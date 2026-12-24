@@ -1,0 +1,33 @@
+[Unit]
+Description=ARK Mainsail gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/ark-gateway /etc/ark-gateway.toml
+Restart=always
+RestartSec=3
+DynamicUser=yes
+StateDirectory=ark-gateway
+StateDirectoryMode=0700
+# never compete with the node next to it
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=512M
+CPUQuota=100%
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

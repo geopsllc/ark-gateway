@@ -1,0 +1,11 @@
+listen = "127.0.0.1:8470"
+rpc = "http://127.0.0.1:4008/api"
+rest = "https://testnet.mainsailhq.com/api"
+data = "/var/lib/ark-gateway"
+poll_ms = 100
+keep_days = 30
+max_streams = 100
+
+[webhook]
+listen = "127.0.0.1:8471"
+node = "http://127.0.0.1:4004"

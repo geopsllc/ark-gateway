@@ -1,0 +1,9 @@
+target/
+data/
+/gateway.toml
+node_modules/
+dist/
+deploy/ark-gateway
+# your own Apache site
+deploy/*.conf
+!deploy/site.example.conf

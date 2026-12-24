@@ -1,0 +1,21 @@
+# Public side: snapshot and stream (put the reverse proxy in front of it)
+listen = "127.0.0.1:8470"
+# The node's JSON-RPC: live blocks, votes, catch-up
+rpc = "http://127.0.0.1:4008/api"
+# Public REST API: history, names, the missed-block scan
+rest = "https://testnet.mainsailhq.com/api"
+# Where state is kept between restarts
+data = "data"
+# Fastest polling while webhooks are off or silent (ms)
+poll_ms = 250
+# Days of blocks and transactions kept in the database
+keep_days = 30
+# Open streams at once; more are told to poll the snapshot (each holds a proxy connection)
+max_streams = 100
+
+# Remove this section to run on polling alone
+[webhook]
+# Where the node sends its events; must be a loopback address
+listen = "127.0.0.1:8471"
+# The node's webhook server
+node = "http://127.0.0.1:4004"
