@@ -118,6 +118,9 @@ impl Db {
         round_of(&self.0, height)
     }
     /// (lowest, highest) block stored
+    pub fn bytes(&self) -> R<u64> {
+        self.0.query_row("SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()", [], |r| r.get(0))
+    }
     pub fn range(&self) -> R<Option<(u64, u64)>> {
         self.0.query_row("SELECT min(number), max(number) FROM blocks", [], |r| Ok(r.get::<_, Option<u64>>(0)?.zip(r.get(1)?)))
     }

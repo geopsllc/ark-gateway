@@ -31,18 +31,16 @@ Lists give `next` (pass it as `before`) and `from`, the oldest block kept.
 
 Clients should go to the public API when the newest block is over 24 s old or a stream is refused.
 
-## Run
-
-```bash
-cargo run --release -- gateway.example.toml
-```
-
-`tools/verify.py` compares a running gateway with the public API. `tools/fake-node.py` stands in for the node's webhooks.
-
 ## Install
 
-`tools/build-linux.sh` builds `dist/ark-gateway`. Copy it with `deploy/` to the server and run `sudo ./install.sh` there.
-For an Apache site, first copy `site.example.conf` to `<name>.conf` in the same folder and put your host name in it.
+On x86_64 Ubuntu 22.04 or newer, next to a Mainsail node:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/geopsllc/ark-gateway/mainsail/install.sh | sudo bash
+```
+
+It installs the newest release as a service and starts it. Run it again to update; config and data are kept, and an update that does not get healthy is undone.
+
 The node needs these settings and a restart:
 
 ```text
@@ -50,6 +48,46 @@ MAINSAIL_WEBHOOKS_ENABLED=true
 MAINSAIL_WEBHOOKS_HOST=127.0.0.1
 MAINSAIL_API_EVM_RATE_LIMIT_WHITELIST=127.0.0.1
 ```
+
+The gateway listens on 127.0.0.1:8470; put a reverse proxy in front of it. For Apache, fill in [site.example.conf](deploy/site.example.conf) and add `-s -- --site FILE` after `bash`.
+
+## Commands
+
+```text
+ark-gateway status [--json]         health, node, history and streams (--json for monitoring)
+ark-gateway start | stop | restart  control the service
+ark-gateway logs [-f] [-n 50]       the service log
+ark-gateway update                  install the newest release
+ark-gateway update --check [--json] only say whether there is one
+```
+
+They work from any folder and ask for sudo only when needed. The config is `/etc/ark-gateway.toml`; restart after a change.
+
+`status` exits with 1 when the gateway is down or behind. `status --json` always prints the whole report:
+
+| Field | What |
+|---|---|
+| `ok`, `problems` | Whether it serves current data, and what needs a look, one line each |
+| `version`, `installed` | Running and installed version |
+| `service` | `state`, `started`, `restarts`, `memory_bytes` |
+| `block` | `number`, `age_s`, `lag_ms` (block time to arrival), `round` |
+| `node` | `ok`, `block` |
+| `source` | `last` (webhook, rpc or rest), `webhooks` (configured), blocks `pushed` and `polled` |
+| `history` | `from`, `since`, `keep_days`, `db_bytes` |
+| `streams` | `open`, `peak`, `max` |
+| `recent` | The newest five blocks |
+
+Times are Unix milliseconds; unknown values are null.
+
+## Build
+
+```bash
+cargo run --release -- run gateway.example.toml
+```
+
+`tools/build-linux.sh` builds for x86_64 Linux into `dist/`; install that with `sudo ./install.sh --from dist`.
+`tools/verify.py` compares a running gateway with the public API. `tools/fake-node.py` stands in for the node's webhooks.
+A tag like `v0.1.0` builds and publishes a release.
 
 ## License
 

@@ -320,7 +320,7 @@ fn round_rec(r: &Value) -> Option<(u64, RoundRec)> {
     Some((num(&r["round"])? as u64, RoundRec { start: num(&r["roundHeight"])? as u64, list }))
 }
 
-fn client(secs: u64) -> reqwest::Client {
+pub fn client(secs: u64) -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent("ark-gateway")
         .timeout(Duration::from_secs(secs))

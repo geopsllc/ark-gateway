@@ -1,0 +1,86 @@
+# Tests and builds every push for x86_64 Linux, and installs the build on a real machine.
+# A tag like v0.1.0 (matching Cargo.toml) also publishes it as a release, which install.sh
+# and `ark-gateway update` download.
+name: Build
+
+on:
+  push:
+    branches: [mainsail]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # the oldest supported Ubuntu: a binary built on a newer one needs its glibc
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          want=v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          [ "$GITHUB_REF_NAME" = "$want" ] || { echo "the tag is $GITHUB_REF_NAME, Cargo.toml says $want"; exit 1; }
+      - uses: dtolnay/rust-toolchain@stable
+      - run: bash -n install.sh && bash -n tools/build-linux.sh
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - name: Package
+        run: |
+          mkdir -p dist/ark-gateway
+          cp target/release/ark-gateway deploy/{ark-gateway.service,gateway.toml,site.example.conf} LICENSE README.md dist/ark-gateway/
+          cd dist
+          tar -czf ark-gateway-linux-x86_64.tar.gz ark-gateway
+          sha256sum ark-gateway-linux-x86_64.tar.gz > ark-gateway-linux-x86_64.tar.gz.sha256
+      - uses: actions/attest-build-provenance@v2
+        if: github.ref_type == 'tag'
+        with:
+          subject-path: dist/ark-gateway-linux-x86_64.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ark-gateway-linux-x86_64
+          path: dist/ark-gateway-linux-x86_64.tar.gz*
+
+  # needs the public testnet, so a release does not wait for it
+  install:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ark-gateway-linux-x86_64
+      - name: Install, control and update in place
+        run: |
+          sha256sum -c ark-gateway-linux-x86_64.tar.gz.sha256
+          tar -xzf ark-gateway-linux-x86_64.tar.gz
+          # no node here: the public one, without webhooks
+          sed -i 's#^rpc = .*#rpc = "https://testnet.mainsailhq.com/rpc/api"#; s/^poll_ms = .*/poll_ms = 1000/; /^\[webhook\]/,$d' ark-gateway/gateway.toml
+          sudo ./install.sh --from ark-gateway
+          sudo ark-gateway restart
+          ark-gateway status --json
+          sudo ./install.sh --from ark-gateway
+          sudo ark-gateway logs -n 20
+          sudo ark-gateway stop
+          ! ark-gateway status
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ark-gateway-linux-x86_64
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" ark-gateway-linux-x86_64.tar.gz* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes

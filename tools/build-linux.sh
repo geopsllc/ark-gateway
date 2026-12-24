@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds dist/ark-gateway for x86_64 Linux in a container (glibc 2.39 or newer).
+# Builds x86_64 Linux in a container (glibc 2.39 or newer) into dist/, ready for install.sh --from dist.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p dist
@@ -10,4 +10,5 @@ docker run --rm -v "$PWD":/src:ro -v "$PWD/dist":/out -v ark-gateway-target:/tar
   export RUSTUP_TOOLCHAIN=stable CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc CARGO_TARGET_DIR=/target
   cd /src && cargo build --release --locked --target x86_64-unknown-linux-gnu 2>&1 | tail -3
   cp /target/x86_64-unknown-linux-gnu/release/ark-gateway /out/'
-ls -l dist/ark-gateway
+cp deploy/{ark-gateway.service,gateway.toml,site.example.conf} dist/
+ls -l dist

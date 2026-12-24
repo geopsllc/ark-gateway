@@ -48,6 +48,11 @@ pub struct Core {
     /// lowest block stored, once the backfill has begun
     pub lo: u64,
     pub source: &'static str,
+    /// for the status: when this run began, how late the last live block was, how many came each way
+    pub started: u64,
+    pub lag_ms: Option<u64>,
+    pub pushed: u64,
+    pub polled: u64,
     run: String,
     seq: u64,
     ring: VecDeque<Arc<Event>>,
@@ -79,6 +84,10 @@ impl Core {
             db,
             genesis,
             genesis_hash,
+            started: now_ms(),
+            lag_ms: None,
+            pushed: 0,
+            polled: 0,
             tip,
             supply: None,
             validators: BTreeMap::new(),
@@ -94,6 +103,11 @@ impl Core {
     pub fn height(&self) -> u64 {
         self.tip.as_ref().map_or(0, |b| b.number)
     }
+    /// When the oldest block kept was made.
+    pub fn since(&self) -> Option<u64> {
+        self.db.block(&self.lo.to_string()).ok().flatten().map(|f| f.block.timestamp)
+    }
+
     pub fn position(&self) -> String {
         format!("{}-{}", self.run, self.seq)
     }
@@ -187,6 +201,14 @@ impl Core {
             self.lo = f.block.number;
         }
         self.source = source;
+        match source {
+            "webhook" => self.pushed += 1,
+            "rpc" => self.polled += 1,
+            _ => {}
+        }
+        if source != "rest" {
+            self.lag_ms = Some(now_ms().saturating_sub(f.block.timestamp));
+        }
         self.tip = Some(f.block.clone());
         let data = self.block_json(&f)?;
         self.emit("block", data);

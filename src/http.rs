@@ -25,6 +25,7 @@ pub struct Web {
     /// a connection of its own, so history reads never hold up live blocks
     pub db: Mutex<Db>,
     pub streams: AtomicUsize,
+    pub streams_peak: AtomicUsize,
     pub max_streams: usize,
     /// the last snapshot, packed: (plain, gzip)
     pub packed: Mutex<(Bytes, Bytes)>,
@@ -134,6 +135,7 @@ async fn stream(State(w): State<Arc<Web>>, Query(q): Query<Since>, h: HeaderMap)
         return error(StatusCode::SERVICE_UNAVAILABLE, "Too many streams");
     }
     let slot = Slot(w.clone());
+    w.streams_peak.fetch_max(w.streams.load(Ordering::Relaxed), Ordering::Relaxed);
     // a reconnecting browser sends where it was; it is newer than the address it first opened
     let at = h.get("last-event-id").and_then(|v| v.to_str().ok()).map(String::from).or(q.since).unwrap_or_default();
     let (resume, position) = {
@@ -276,9 +278,27 @@ async fn missed(State(w): State<Arc<Web>>, Query(q): Query<Days>, h: HeaderMap) 
 }
 
 async fn health(State(w): State<Arc<Web>>) -> Response {
+    let bytes = w.read(|db| db.bytes()).await.ok();
     let c = w.app.core();
     let age = c.tip.as_ref().map(|b| now_ms().saturating_sub(b.timestamp) / 1000);
     let ok = c.round.is_some() && age.is_some_and(|a| a < 90);
-    let body = json!({ "ok": ok, "block": c.height(), "age": age, "source": c.source, "from": c.lo, "streams": w.streams.load(Ordering::Relaxed) });
+    let body = json!({
+        "ok": ok,
+        "version": env!("CARGO_PKG_VERSION"),
+        "started": c.started,
+        "block": c.height(),
+        "age": age,
+        "lag_ms": c.lag_ms,
+        "round": c.round.as_ref().map(|r| r.number),
+        "source": c.source,
+        "pushed": c.pushed,
+        "polled": c.polled,
+        "from": c.lo,
+        "since": c.since(),
+        "db_bytes": bytes,
+        "streams": w.streams.load(Ordering::Relaxed),
+        "streams_peak": w.streams_peak.load(Ordering::Relaxed),
+        "streams_max": w.max_streams,
+    });
     answer(if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }, "no-store", body.to_string())
 }

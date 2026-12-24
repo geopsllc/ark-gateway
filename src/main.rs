@@ -1,4 +1,5 @@
 mod abi;
+mod cli;
 mod config;
 mod core;
 mod db;
@@ -14,15 +15,20 @@ use std::time::Duration;
 
 #[tokio::main]
 async fn main() {
-    if let Err(e) = run().await {
-        log(format!("ark-gateway: {e}"));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let done = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["run"] => run(cli::CONFIG).await,
+        ["run", file] => run(file).await,
+        _ => cli::run(&args).await,
+    };
+    if let Err(e) = done {
+        eprintln!("ark-gateway: {e}");
         std::process::exit(1);
     }
 }
 
-async fn run() -> Result<(), String> {
-    let path = std::env::args().nth(1).unwrap_or_else(|| "gateway.toml".into());
-    let cfg = config::Config::load(&path)?;
+async fn run(path: &str) -> Result<(), String> {
+    let cfg = config::Config::load(path)?;
     std::fs::create_dir_all(&cfg.data).map_err(|e| format!("{}: {e}", cfg.data.display()))?;
     let file = cfg.data.join("gateway.db");
     let open = || db::Db::open(&file).map_err(|e| format!("{}: {e}", file.display()));
@@ -67,7 +73,7 @@ async fn run() -> Result<(), String> {
     let fill = tokio::spawn(ingest::backfill(app.clone()));
     let names = tokio::spawn(ingest::directory(app.clone(), genesis.1));
 
-    let web = Arc::new(http::Web { app, db: Mutex::new(open()?), streams: AtomicUsize::new(0), max_streams: cfg.max_streams, packed: Default::default() });
+    let web = Arc::new(http::Web { app, db: Mutex::new(open()?), streams: AtomicUsize::new(0), streams_peak: AtomicUsize::new(0), max_streams: cfg.max_streams, packed: Default::default() });
     let l = tokio::net::TcpListener::bind(cfg.listen).await.map_err(|e| format!("{}: {e}", cfg.listen))?;
     log(format!("listening on {}", cfg.listen));
     let server = tokio::spawn(async move { axum::serve(l, http::router(web)).await });
