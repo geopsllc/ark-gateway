@@ -120,6 +120,8 @@ pub fn client(secs: u64) -> reqwest::Client {
         .timeout(Duration::from_secs(secs))
         .connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none())
+        // the node closes connections it said it would keep, which fails the next read on them
+        .pool_max_idle_per_host(0)
         .build()
         .expect("http client")
 }

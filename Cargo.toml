@@ -1,6 +1,6 @@
 [package]
 name = "ark-gateway"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "Snapshot and live stream of the ARK Core v3 chain for explorers and wallets"

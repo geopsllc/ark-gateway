@@ -22,7 +22,7 @@ pub async fn serve(cfg: Webhook, file: PathBuf, out: mpsc::Sender<News>) -> Res<
     let l = tokio::net::TcpListener::bind(cfg.listen).await.map_err(|e| format!("webhook port: {e}"))?;
     tokio::spawn(async move { axum::serve(l, router).await });
     tokio::spawn(async move {
-        let (http, mut ok) = (reqwest::Client::builder().timeout(Duration::from_secs(5)).build().expect("http client"), None);
+        let (http, mut ok) = (crate::source::client(5), None);
         loop {
             let r = register(&http, &cfg, &file, &st).await;
             if ok != Some(r.is_ok()) {
