@@ -1,28 +1,49 @@
-//! Keeps the core current: webhooks push blocks, polling and catch-up cover what they miss, and
-//! background tasks confirm RPC blocks, fill the history and refresh the directory.
-use crate::core::{now_ms, Core, Round, BLOCK_MS};
+//! Keeps the core current: webhooks say when there is a block, polling covers what they miss, and
+//! background tasks fill the history and count voters. All data comes from the node's own API; it
+//! also forges, so nothing here asks for much at once.
+use crate::core::{now_ms, Core, Round, TOP};
 use crate::model::{Block, FullBlock};
-use crate::source::{Res, Rest, Rpc};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use crate::order::{misses, Miss};
+use crate::source::{Api, Res};
 use futures_util::{StreamExt, TryStreamExt};
-use tokio::sync::{mpsc, Notify};
-use tokio::time::{sleep, timeout};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{atomic::{AtomicU8, Ordering::Relaxed}, Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio::time::sleep;
 
 pub struct App {
     pub core: Mutex<Core>,
-    pub rpc: Rpc,
-    pub rest: Rest,
+    pub api: Api,
     pub poll_ms: u64,
     pub keep_ms: u64,
     pub max_db: u64,
-    /// the directory needs another read (new validator or name)
-    pub names: Notify,
+    /// forging orders of rounds looked at lately
+    pub orders: Mutex<VecDeque<(u64, Vec<String>)>>,
+    /// what to read again now the chain moved on: 0 nothing, 1 the round and the top validators, 2 all
+    pub stale: AtomicU8,
+    /// validators whose voters changed
+    pub recount: Mutex<VecDeque<String>>,
 }
 
 impl App {
     pub fn core(&self) -> MutexGuard<'_, Core> {
         self.core.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    async fn order(&self, round: u64) -> Res<Vec<String>> {
+        let hit = |l: &VecDeque<(u64, Vec<String>)>| l.iter().find(|o| o.0 == round).map(|o| o.1.clone());
+        if let Some(o) = hit(&self.orders.lock().unwrap_or_else(|e| e.into_inner())) {
+            return Ok(o);
+        }
+        let seats = self.core().net.seats;
+        let o = self.api.round(round, seats).await?;
+        let mut l = self.orders.lock().unwrap_or_else(|e| e.into_inner());
+        l.push_back((round, o.clone()));
+        if l.len() > 16 {
+            l.pop_front();
+        }
+        Ok(o)
     }
 }
 
@@ -33,8 +54,10 @@ fn db(e: rusqlite::Error) -> String {
     format!("database: {e}")
 }
 
-/// First state: the round, names, votes and supply, then the live loop.
-pub async fn run(app: Arc<App>, mut hooks: mpsc::Receiver<FullBlock>) {
+/// A block the node says it applied: height and id.
+pub type News = (u64, String);
+
+pub async fn run(app: Arc<App>, mut hooks: mpsc::Receiver<News>) {
     while let Err(e) = start(&app).await {
         log(format!("start: {e}"));
         sleep(Duration::from_secs(5)).await;
@@ -44,8 +67,11 @@ pub async fn run(app: Arc<App>, mut hooks: mpsc::Receiver<FullBlock>) {
     loop {
         let wait = next_poll(&app, errors);
         let done = tokio::select! {
-            Some(f) = hooks.recv() => take(&app, f).await,
-            _ = sleep(wait) => poll(&app).await,
+            Some((h, id)) = hooks.recv() => follow(&app, h, &id, "webhook").await,
+            _ = sleep(wait) => match app.api.last().await {
+                Ok(b) => follow(&app, b.height, &b.id, "poll").await,
+                Err(e) => Err(e),
+            },
         };
         match done {
             Ok(()) => errors = 0,
@@ -60,226 +86,201 @@ pub async fn run(app: Arc<App>, mut hooks: mpsc::Receiver<FullBlock>) {
 }
 
 async fn start(app: &App) -> Res<()> {
-    let rows = app.rest.validators().await?;
-    app.core().directory(&rows);
-    let supply = app.rest.supply().await?;
-    app.core().supply = Some(supply);
-    // too far behind to be worth catching up: begin again from the tip
-    let (tip, height) = (app.rpc.tip().await?, app.core().height());
-    if height > 0 && (tip.saturating_sub(height)) * BLOCK_MS > app.keep_ms {
-        let c = &mut *app.core();
-        c.db.wipe().map_err(db)?;
-        c.tip = None;
-        c.lo = 0;
+    let last = app.api.last().await?;
+    let counts: HashMap<String, u64> = {
+        let mut c = app.core();
+        // too far behind to be worth catching up: begin again from the tip
+        if c.tip.as_ref().is_some_and(|t| last.ms.saturating_sub(t.ms) > app.keep_ms) {
+            c.wipe().map_err(db)?;
+        }
+        c.db.meta("voters").map_err(db)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    };
+    load(app).await?;
+    for (k, n) in counts {
+        app.core().set_voters(&k, n);
     }
     if app.core().tip.is_none() {
-        let b = app.rest.blocks(supply.0, supply.0).await?.pop().ok_or("rest: no tip block")?;
-        let f = app.rest.with_txs(b).await?;
-        app.core().apply(f, "rest").map_err(db)?;
+        let b = blocks(app, last.height, last.height).await?.remove(0);
+        app.core().apply(b, &[], "start").map_err(db)?;
     }
-    let height = app.core().height();
-    load_round(app, height).await?;
-    catch_up(app).await?;
-    votes(app).await
+    follow(app, last.height, &last.id, "catch-up").await?;
+    running_round(app).await
+}
+
+/// All validators and the supply.
+async fn load(app: &App) -> Res<()> {
+    let rows = app.api.validators(true).await?;
+    app.core().directory(rows);
+    let supply = app.api.supply().await?;
+    app.core().supply = Some(supply);
+    Ok(())
 }
 
 /// When to look for the next block: right when it is due without webhooks, later as their backup.
 fn next_poll(app: &App, errors: u32) -> Duration {
     if errors > 0 {
-        return Duration::from_millis((500 * u64::from(errors)).min(5000));
+        return Duration::from_millis((250 * u64::from(errors)).min(5000));
     }
     let c = app.core();
-    let due = c.tip.as_ref().map_or(0, |b| b.timestamp) + BLOCK_MS;
-    let first = due + if c.source == "webhook" { 2000 } else { 900 };
+    let due = c.tip.as_ref().map_or(0, |b| b.ms) + c.net.block_ms;
+    let first = due + if c.source == "webhook" { 2000 } else { 300 };
     let now = now_ms();
     Duration::from_millis(match now.checked_sub(first) {
         None => first - now,
-        Some(late) if late < 3000 => app.poll_ms,
-        Some(late) if late < 60_000 => app.poll_ms.max(1000),
-        _ => 3000,
+        // a missed turn puts the next block 8 s later: no hurry in between
+        Some(late) if late % c.net.block_ms < 3000 && late < 60_000 => app.poll_ms,
+        _ => 1000,
     })
 }
 
-async fn poll(app: &App) -> Res<()> {
-    let next = app.core().height() + 1;
-    match app.rpc.block(next).await? {
-        Some(f) => take_as(app, f, "rpc").await,
-        None => Ok(()),
+/// Goes to the block the node is at.
+async fn follow(app: &App, height: u64, id: &str, source: &'static str) -> Res<()> {
+    let at = app.core().tip.as_ref().map(|t| (t.height, t.id.clone())).ok_or("no tip")?;
+    if height < at.0 || (height == at.0 && id == at.1) {
+        return refresh(app).await; // known; or the node is going back, and says so with its next blocks
     }
-}
-
-async fn take(app: &App, f: FullBlock) -> Res<()> {
-    take_as(app, f, "webhook").await
-}
-
-async fn take_as(app: &App, f: FullBlock, source: &'static str) -> Res<()> {
-    let n = f.block.number;
-    if n <= app.core().height() {
-        // polling was first: the webhook still has the exact round and time
-        return if f.block.exact { app.core().confirm(vec![f]).map_err(db) } else { Ok(()) };
+    if height == at.0 {
+        return forked(app).await;
     }
-    if n > app.core().height() + 1 {
-        fill(app, n - 1).await?;
-    }
-    add(app, f, source).await?;
-    if app.core().tip.as_ref().is_some_and(|b| b.timestamp + 2 * BLOCK_MS < now_ms()) {
-        catch_up(app).await?;
-    }
-    votes(app).await
-}
-
-/// Adds the next block, and gets the next round ready when it was the last of its round.
-async fn add(app: &App, f: FullBlock, source: &'static str) -> Res<()> {
-    let n = f.block.number;
-    if !app.core().round.as_ref().is_some_and(|r| r.rec.has(n)) {
-        if let Err(e) = load_round(app, n).await {
-            log(format!("round of block {n}: {e}"));
+    let mut from = at.0 + 1;
+    while from <= height {
+        for f in blocks(app, from, (from + 99).min(height)).await? {
+            let (n, before) = (f.block.height, app.core().tip.clone().ok_or("no tip")?);
+            if f.block.previous != before.id {
+                return forked(app).await;
+            }
+            let named: Vec<String> = f.txs.iter().flat_map(|t| t["asset"]["votes"].as_array().into_iter().flatten()).filter_map(|v| Some(v.as_str()?.get(1..)?.to_string())).collect();
+            // registrations, votes and resignations change more than the first 100 rows can show
+            let mut all = f.txs.iter().any(|t| t["typeGroup"] == 1 && matches!(t["type"].as_u64(), Some(2 | 3 | 7)));
+            let m = missed(app, before.ms, n, f.block.ms).await?;
+            app.core().apply(f, &m, if n == height { source } else { "catch-up" }).map_err(db)?;
+            all |= n % app.core().net.seats == 0; // a round is over: everyone is ranked again
+            app.stale.fetch_max(if all { 2 } else { 1 }, Relaxed);
+            if !named.is_empty() {
+                app.recount.lock().unwrap_or_else(|e| e.into_inner()).extend(named);
+            }
+            from = n + 1;
         }
     }
-    let renames = app.core().renames(&f.txs);
-    if !app.core().apply(f, source).map_err(db)? {
-        return Err(format!("block {n} does not follow the tip"));
-    }
-    if renames {
-        app.names.notify_one();
-    }
-    let (over, live) = {
-        let c = app.core();
-        let live = c.tip.as_ref().is_some_and(|b| b.timestamp + BLOCK_MS * 3 / 2 > now_ms());
-        (c.round.as_ref().is_some_and(|r| !r.rec.has(n + 1)), live)
-    };
-    if over && live {
-        next_round(app).await;
+    refresh(app).await
+}
+
+/// The round and the validators as of the newest block. Votes move with every block: its reward
+/// counts for whoever its validator votes for.
+async fn refresh(app: &App) -> Res<()> {
+    let what = app.stale.load(Relaxed);
+    if what > 0 {
+        running_round(app).await?;
+        let rows = app.api.validators(what > 1).await?;
+        app.core().directory(rows);
+        app.stale.store(0, Relaxed);
     }
     Ok(())
 }
 
-/// The new round's validators from the contract, as soon as the last block is in. If this fails,
-/// REST has them by the time the next block arrives.
-async fn next_round(app: &App) {
-    let (mut old, shift) = match &app.core().round {
-        Some(r) => (r.rec.list.clone(), r.shift),
-        None => return,
-    };
-    let n = old.len();
-    old.rotate_right(shift.unwrap_or(0) % n);
-    for _ in 0..10 {
-        match app.rpc.round_validators().await {
-            // the node may answer with the old round for a moment
-            Ok(raw) if !raw.is_empty() && raw != old => {
-                if let Err(e) = app.core().next_round(raw) {
-                    log(db(e));
-                }
-                return;
-            }
-            Ok(_) => sleep(Duration::from_millis(app.poll_ms)).await,
-            Err(e) => {
-                log(format!("next round: {e}"));
-                sleep(Duration::from_millis(500)).await;
-            }
-        }
+/// The turns missed before the block at `height`, from its time and that of the block before.
+async fn missed(app: &App, before: u64, height: u64, ms: u64) -> Res<Vec<Miss>> {
+    let net = app.core().net.clone();
+    let (a, z) = (net.slot(before), net.slot(ms));
+    if z <= a + 1 {
+        return Ok(vec![]);
     }
+    Ok(misses(&net, a, (height, z), &app.order(net.round(height)).await?))
 }
 
-/// Makes the round of `height` the running one, from the database or REST.
-async fn load_round(app: &App, height: u64) -> Res<()> {
-    let stored = app.core().db.round_of(height).map_err(db)?;
-    let (number, rec) = match stored {
-        Some(r) => r,
-        None => {
-            let after = app.core().round.as_ref().map(|r| r.number + 1);
-            let near = match after {
-                Some(n) => app.rest.round(n).await.ok().filter(|r| r.1.has(height)),
-                None => None,
-            };
-            match near {
-                Some(r) => r,
-                None => app.rest.rounds(1).await?.into_iter().find(|r| r.1.has(height)).ok_or("not known yet")?,
-            }
-        }
+/// The round of the next block; the node has it as soon as the last block of the round before is in.
+async fn running_round(app: &App) -> Res<()> {
+    let number = {
+        let c = app.core();
+        c.net.round(c.height() + 1)
     };
-    // where this order starts in the contract's, if the contract is still on this round
-    let raw = app.rpc.round_validators().await.unwrap_or_default();
-    let n = rec.list.len();
-    let shift = raw.iter().position(|a| *a == rec.list[0]).filter(|s| raw.len() == n && (0..n).all(|i| raw[(s + i) % n] == rec.list[i]));
-    app.core().set_round(Round { number, rec, next: None, shift }).map_err(db)
-}
-
-/// Blocks up to `to`: over RPC, or from REST when it is a long way.
-async fn fill(app: &App, to: u64) -> Res<()> {
-    loop {
-        let from = app.core().height() + 1;
-        if from > to {
-            return Ok(());
-        }
-        let mut list = vec![];
-        if to - from > 200 {
-            list = rest_range(app, from, (from + 99).min(to)).await.unwrap_or_default();
-        }
-        if list.is_empty() {
-            list = app.rpc.blocks(from, (from + 9).min(to)).await?;
-        }
-        if list.is_empty() {
-            return Err(format!("block {from} is not available"));
-        }
-        for f in list {
-            add(app, f, "catch-up").await?;
-        }
+    if app.core().round.as_ref().is_some_and(|r| r.number == number) {
+        return Ok(());
     }
+    let mut tries = 0;
+    let order = loop {
+        match app.order(number).await {
+            Err(_) if tries < 20 => tries += 1,
+            r => break r?,
+        }
+        sleep(Duration::from_millis(100)).await;
+    };
+    app.core().set_round(Round { number, order });
+    Ok(())
 }
 
-async fn catch_up(app: &App) -> Res<()> {
-    let tip = app.rpc.tip().await?;
-    fill(app, tip).await
+/// Our newest blocks are not the node's: goes back to the last one both have.
+async fn forked(app: &App) -> Res<()> {
+    let top = app.core().height();
+    let from = top.saturating_sub(99).max(1);
+    let ours = app.core().db.ids(from).map_err(db)?;
+    let theirs: HashMap<u64, String> = app.api.blocks(from, top).await?.into_iter().map(|b| (b.height, b.id)).collect();
+    let Some(split) = ours.iter().find(|(h, id)| theirs.get(h).is_some_and(|t| t != id)).map(|o| o.0) else {
+        return Err("the node's newest block does not follow ours yet".into());
+    };
+    log(format!("the chain forked: {} blocks from {split} on are read again", top + 1 - split));
+    // what the node said about rounds in between may have changed too
+    app.orders.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    // everything new first, so clients go from one state straight to the other
+    let first = if split == ours[0].0 { Some(blocks(app, split, split).await?.remove(0)) } else { None };
+    let number = app.core().net.round(if first.is_some() { split + 1 } else { split });
+    let (order, rows, supply) = (app.order(number).await?, app.api.validators(true).await?, app.api.supply().await?);
+    let mut c = app.core();
+    match first {
+        Some(f) => {
+            c.wipe().map_err(db)?;
+            c.apply(f, &[], "start").map_err(db)?;
+        }
+        None => c.rewind(split - 1).map_err(db)?,
+    }
+    c.directory(rows);
+    c.supply = Some(supply);
+    c.set_round(Round { number, order });
+    Ok(())
 }
 
-/// About how much JSON a block's transactions and logs come to.
-fn weight(b: &Block) -> u64 {
-    b.payload_size * 2 + b.gas_used / 4
-}
-/// How much of that is read at once.
-const LOAD: u64 = 8 << 20;
+/// How much of transactions is read at once.
+const LOAD: u64 = 4 << 20;
 
-/// A contiguous stretch from REST with transactions; what it does not have yet, or is too much at
-/// once, is left off.
-async fn rest_range(app: &App, from: u64, to: u64) -> Res<Vec<FullBlock>> {
-    let (mut out, mut load): (Vec<FullBlock>, u64) = (vec![], 0);
-    for (i, b) in app.rest.blocks(from, to).await?.into_iter().enumerate() {
-        load += weight(&b);
-        if b.number != from + i as u64 || (load > LOAD && !out.is_empty()) {
+/// Blocks with their transactions, from `from` on without a gap; fewer when they are large. The
+/// node's database has a new block a moment after the node says so.
+async fn blocks(app: &App, from: u64, to: u64) -> Res<Vec<FullBlock>> {
+    let mut list = vec![];
+    for _ in 0..60 {
+        list = app.api.blocks(from, to).await?;
+        if list.first().is_some_and(|b| b.height == from) {
             break;
         }
-        out.push(if b.transactions_count > 0 { app.rest.with_txs(b).await? } else { FullBlock { block: b, txs: vec![] } });
+        sleep(Duration::from_millis(40)).await;
     }
-    Ok(out)
+    let (mut n, mut load) = (0, 0);
+    for b in &list {
+        load += b.payload * 3;
+        if b.height != from + n as u64 || (load > LOAD && n > 0) {
+            break;
+        }
+        n += 1;
+    }
+    if n == 0 {
+        return Err(format!("block {from} is not available"));
+    }
+    list.truncate(n);
+    futures_util::stream::iter(list.into_iter().map(|b| with_txs(app, b))).buffered(4).try_collect().await
+}
+async fn with_txs(app: &App, b: Block) -> Res<FullBlock> {
+    if b.transactions == 0 {
+        return Ok(FullBlock { block: b, txs: vec![] });
+    }
+    for _ in 0..20 {
+        if let Ok(f) = app.api.with_txs(b.clone()).await {
+            return Ok(f);
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    app.api.with_txs(b).await
 }
 
-async fn votes(app: &App) -> Res<()> {
-    let list = app.rpc.validators().await?;
-    if app.core().votes(list) {
-        app.names.notify_one();
-    }
-    Ok(())
-}
-
-/// Replaces blocks read over RPC with REST's exact ones.
-pub async fn confirm(app: Arc<App>) {
-    let mut wait = 500;
-    loop {
-        sleep(Duration::from_millis(wait)).await;
-        let Ok(Some((lo, hi))) = app.core().db.inexact() else {
-            wait = 500;
-            continue;
-        };
-        let done = match rest_range(&app, lo, hi.min(lo + 99)).await {
-            Ok(l) if !l.is_empty() => app.core().confirm(l).map_err(db).is_ok(),
-            _ => false,
-        };
-        wait = if done { 500 } else { (wait * 2).min(30_000) };
-    }
-}
-
-/// Fills the history down to `keep_days` (or genesis), newest first, then only prunes.
+/// Fills the history down to `keep_days`, newest first, then only prunes.
 pub async fn backfill(app: Arc<App>) {
     while app.core().round.is_none() || app.core().lo == 0 {
         sleep(Duration::from_millis(500)).await;
@@ -287,7 +288,8 @@ pub async fn backfill(app: Arc<App>) {
     let mut said = false;
     loop {
         match step(&app).await {
-            Ok(true) => {}
+            // a breath between pages; the whole history takes some minutes
+            Ok(true) => sleep(Duration::from_millis(30)).await,
             Ok(false) => {
                 if !said {
                     log(format!("history from block {}", app.core().lo));
@@ -335,70 +337,61 @@ async fn tidy(app: &App, old: u64) -> rusqlite::Result<()> {
 }
 
 async fn step(app: &App) -> Res<bool> {
-    let (lo, first) = {
+    let lo = {
         let c = app.core();
-        if c.covers(now_ms().saturating_sub(app.keep_ms)) {
+        // full: tidy() drops from this end
+        if c.covers(now_ms().saturating_sub(app.keep_ms)) || c.db.used().map_err(db)? > app.max_db / 10 * 8 {
             return Ok(false);
         }
-        if c.db.used().map_err(db)? > app.max_db / 10 * 8 {
-            return Ok(false); // full: tidy() drops from this end
-        }
-        (c.lo, c.genesis + 1)
+        c.db.block(&c.lo.to_string()).map_err(db)?.ok_or("the oldest block is gone")?.block
     };
-    // four pages at a time, stored from the top down
-    let pages: Vec<(u64, u64)> = (0..4u64).map_while(|i| lo.checked_sub(1 + i * 100).filter(|hi| *hi >= first).map(|hi| (hi.saturating_sub(99).max(first), hi))).collect();
-    let low = pages.last().map_or(first, |p| p.0);
-    // the rounds of these blocks first, so their missed turns are known
-    let mut page = 1;
-    while app.core().db.round_of(low).map_err(db)?.is_none() {
-        let newest = app.core().round.as_ref().map_or(0, |r| r.number);
-        let at = app.core().db.round_of(lo).map_err(db)?.map_or(newest, |r| r.0);
-        let list = app.rest.rounds((newest.saturating_sub(at)) / 100 + page).await?;
-        if list.is_empty() {
-            return Err(format!("no round for block {low}"));
+    // the newest stretch below, four pages at a time: as many as are wise to hold at once
+    let pages = (0..4u64).rev().filter_map(|i| (lo.height - 1).checked_sub(i * 100).filter(|top| *top > 0)).map(|top| app.api.blocks(top.saturating_sub(99).max(1), top));
+    let mut list: Vec<Block> = futures_util::future::try_join_all(pages).await?.into_iter().flatten().collect();
+    let mut load = 0;
+    let keep = list.iter().rev().take_while(|b| { load += b.payload * 3; load <= LOAD }).count().max(1);
+    list.drain(..list.len().saturating_sub(keep));
+    let mut steps = vec![];
+    for (a, b) in list.iter().zip(list.iter().skip(1).chain([&lo])) {
+        if a.id != b.previous {
+            return Err(format!("block {} does not follow {}", b.height, a.height));
         }
-        app.core().db.put_rounds(&list).map_err(db)?;
-        page += 1;
+        steps.push((a.ms, b.height, b.ms));
     }
-    // from the newest down, as much as is wise to hold at once
-    let (mut list, mut load) = (vec![], 0);
-    for page in futures_util::future::join_all(pages.iter().map(|(a, z)| app.rest.blocks(*a, *z))).await {
-        for b in page?.into_iter().rev() {
-            load += weight(&b);
-            if b.number + 1 + list.len() as u64 != lo || (load > LOAD && !list.is_empty()) {
-                load = u64::MAX / 2; // nothing after it either
-                break;
-            }
-            list.push(b);
-        }
-    }
-    let full = list.into_iter().rev().map(|b| async move { if b.transactions_count > 0 { app.rest.with_txs(b).await } else { Ok(FullBlock { block: b, txs: vec![] }) } });
-    let full: Vec<FullBlock> = futures_util::stream::iter(full).buffered(4).try_collect().await?;
-    if !app.core().prepend(&full).map_err(db)? {
+    let gone = futures_util::stream::iter(steps.into_iter().map(|(a, h, b)| missed(app, a, h, b))).buffered(4).try_collect::<Vec<_>>().await?.concat();
+    let full: Vec<FullBlock> = futures_util::stream::iter(list.into_iter().map(|b| with_txs(app, b))).buffered(4).try_collect().await?;
+    if !app.core().prepend(&full, &gone).map_err(db)? {
         return Err("a page came back incomplete".into());
     }
     Ok(true)
 }
 
-/// Names and keys: at once when something new shows up, else every half hour. Also notices a reset.
-pub async fn directory(app: Arc<App>, genesis: String) {
+/// Counts the voters of the top validators, one at a time: at once after a vote, else each every
+/// quarter of an hour or so.
+pub async fn voters(app: Arc<App>) {
+    let mut counted: HashMap<String, u64> = HashMap::new();
     loop {
-        let news = timeout(Duration::from_secs(1800), app.names.notified()).await.is_ok();
-        // REST may trail the block by a moment: look again until it shows
-        for wait in if news { &[1, 2, 5, 15][..] } else { &[0] } {
-            sleep(Duration::from_secs(*wait)).await;
-            match app.rest.validators().await {
-                Ok(rows) => {
-                    if app.core().directory(&rows) {
-                        break;
-                    }
-                }
-                Err(e) => log(e),
+        let queued = app.recount.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        let top: Vec<String> = app.core().ranked().into_iter().filter(|v| (1..=TOP).contains(&v.rank)).map(|v| v.public_key.clone()).collect();
+        let fresh = top.iter().all(|k| counted.contains_key(k));
+        let next = queued.filter(|k| top.contains(k)).or_else(|| top.into_iter().min_by_key(|k| counted.get(k).copied().unwrap_or(0)));
+        let Some(key) = next else {
+            sleep(Duration::from_secs(2)).await;
+            continue;
+        };
+        counted.insert(key.clone(), now_ms());
+        if let Ok(n) = app.api.voters(&key).await {
+            let mut c = app.core();
+            if c.set_voters(&key, n) {
+                let all: HashMap<&String, u64> = c.validators.iter().filter_map(|(k, v)| Some((k, v.voters?))).collect();
+                let _ = c.db.set_meta("voters", &serde_json::to_string(&all).unwrap());
             }
         }
-        if app.rest.genesis().await.is_ok_and(|g| g.1 != genesis) {
-            log("the chain was reset: restarting");
-            std::process::exit(3);
+        for _ in 0..if fresh { 40 } else { 1 } {
+            sleep(Duration::from_millis(250)).await;
+            if !app.recount.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                break;
+            }
         }
     }
 }

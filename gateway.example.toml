@@ -1,9 +1,7 @@
 # Public side: snapshot and stream (put the reverse proxy in front of it)
 listen = "127.0.0.1:8470"
-# The node's JSON-RPC: live blocks, votes, catch-up
-rpc = "http://127.0.0.1:4008/api"
-# Public REST API: history, names, the missed-block scan
-rest = "https://testnet.mainsailhq.com/api"
+# The node's own API: everything is read from it
+api = "http://127.0.0.1:4003/api"
 # Where state is kept between restarts
 data = "data"
 # Fastest polling while webhooks are off or silent (ms)

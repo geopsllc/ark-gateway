@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Installs or updates ark-gateway on x86_64 Linux from its newest GitHub release.
+# Installs or updates ark-gateway on x86_64 Linux for an ARK Core v3 node, from its newest GitHub release.
 #
-#   curl -fsSL https://raw.githubusercontent.com/geopsllc/ark-gateway/mainsail/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/geopsllc/ark-gateway/corev3/install.sh | sudo bash
 #
 # Options (after `sudo bash -s --`):
-#   --version v0.1.0   a specific release
+#   --version core-v0.1.0   a specific release
 #   --from DIR         install from an unpacked release or a local build, no download
 #   --site FILE        also install this Apache site (see site.example.conf)
 #
@@ -19,10 +19,10 @@ main() {
   die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
   while [ $# -gt 0 ]; do
     case "$1" in
-      --version) RELEASE=${2:?--version needs a release like v0.1.0}; shift ;;
+      --version) RELEASE=${2:?--version needs a release like core-v0.1.0}; shift ;;
       --from) FROM=${2:?--from needs a folder}; shift ;;
       --site) SITE=${2:?--site needs a file}; shift ;;
-      -h|--help) echo "usage: install.sh [--version vX.Y.Z | --from DIR] [--site FILE]"; exit 0 ;;
+      -h|--help) echo "usage: install.sh [--version core-vX.Y.Z | --from DIR] [--site FILE]"; exit 0 ;;
       *) die "unknown option: $1" ;;
     esac
     shift
@@ -36,8 +36,12 @@ main() {
   if [ -z "$FROM" ]; then
     [ "$(uname -m)" = x86_64 ] || die "no release for $(uname -m): build it and use --from"
     asset=ark-gateway-linux-x86_64.tar.gz
+    if [ "$RELEASE" = latest ]; then
+      # GitHub's own "latest" is the Mainsail one
+      RELEASE=$(curl --proto '=https' --tlsv1.2 -fsSL "https://api.github.com/repos/$REPO/releases?per_page=50" | grep -oE '"tag_name": *"core-v[0-9.]+"' | grep -oE 'core-v[0-9.]+' | sort -V | tail -1) || true
+      [ -n "$RELEASE" ] || die "no release found: name one with --version"
+    fi
     base=https://github.com/$REPO/releases/download/$RELEASE
-    [ "$RELEASE" != latest ] || base=https://github.com/$REPO/releases/latest/download
     say "Downloading $asset ($RELEASE)"
     for f in "$asset" "$asset.sha256"; do
       curl --proto '=https' --tlsv1.2 -fsSL "$base/$f" -o "$tmp/$f" || die "download failed: $base/$f"

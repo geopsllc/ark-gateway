@@ -1,27 +1,58 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 
-/// A block, with the REST API's field names.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// What the gateway itself needs of a block; `body` is the block as the public API gives it.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Block {
-    pub hash: String,
-    pub number: u64,
-    pub parent_hash: String,
-    pub proposer: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub username: Option<String>,
-    /// consensus round it was proposed in: the number of proposers before it that missed
-    pub round: u32,
-    pub reward: String,
-    pub fee: String,
-    pub gas_used: u64,
+    pub id: String,
+    pub height: u64,
+    pub previous: String,
+    /// public key
+    pub generator: String,
     /// ms
-    pub timestamp: u64,
-    pub transactions_count: u32,
-    pub payload_size: u64,
-    /// false: read over RPC, `round` and the milliseconds are worked out, not read
-    pub exact: bool,
+    pub ms: u64,
+    pub fee: u128,
+    pub reward: u128,
+    pub transactions: u32,
+    /// size of its transactions
+    pub payload: u64,
+    pub body: Value,
+}
+
+impl Block {
+    pub fn read(mut v: Value) -> Option<Block> {
+        v.as_object_mut()?.remove("confirmations"); // they change with every block
+        Some(Block {
+            id: v["id"].as_str()?.into(),
+            height: v["height"].as_u64()?,
+            previous: v["previous"].as_str().unwrap_or("").into(),
+            generator: v["generator"]["publicKey"].as_str()?.into(),
+            ms: v["timestamp"]["unix"].as_u64()? * 1000,
+            fee: num(&v["forged"]["fee"])?,
+            reward: num(&v["forged"]["reward"])?,
+            transactions: v["transactions"].as_u64()? as u32,
+            payload: v["payload"]["length"].as_u64().unwrap_or(0),
+            body: v,
+        })
+    }
+
+    /// One of its transactions, with the height and time the API leaves out there.
+    pub fn tx(&self, mut t: Value) -> Value {
+        if let Some(o) = t.as_object_mut() {
+            o.remove("confirmations");
+            o.insert("height".into(), self.height.into());
+            o.insert("timestamp".into(), self.body["timestamp"].clone());
+        }
+        t
+    }
+}
+
+/// A number the API may send as a number or a decimal string.
+pub fn num(v: &Value) -> Option<u128> {
+    match v {
+        Value::String(s) => s.parse().ok(),
+        v => v.as_u64().map(u128::from),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -30,47 +61,16 @@ pub struct FullBlock {
     pub txs: Vec<Value>,
 }
 
-/// A round's first block and its validators, in turn order (cyclic: the first may be off).
-#[derive(Clone, Debug, PartialEq)]
-pub struct RoundRec {
-    pub start: u64,
-    pub list: Vec<String>,
-}
-impl RoundRec {
-    pub fn has(&self, height: u64) -> bool {
-        height >= self.start && height < self.start + self.list.len() as u64
-    }
-}
-
-/// A turn that produced no block.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Miss {
-    pub height: u64,
-    /// the consensus round that was missed
-    pub k: u32,
-    pub ms: u64,
-    pub address: String,
-}
-
-/// Who missed before `b` was proposed: the `b.round` validators ahead of its proposer.
-pub fn misses(b: &Block, r: &RoundRec) -> Vec<Miss> {
-    let n = r.list.len();
-    let Some(i) = r.list.iter().position(|a| *a == b.proposer) else { return vec![] };
-    (0..b.round as usize)
-        .map(|k| Miss { height: b.number, k: k as u32, ms: b.timestamp, address: r.list[(i + n * (b.round as usize / n + 1) + k - b.round as usize) % n].clone() })
-        .collect()
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Validator {
     pub address: String,
     pub public_key: String,
     pub username: String,
-    pub bls: String,
     pub votes: String,
-    pub voters: u64,
-    /// 0: not ranked (resigned or without a BLS key)
+    /// voters with at least 1 ARK; null: not counted (only the top 100 are)
+    pub voters: Option<u64>,
+    /// 0: resigned
     pub rank: u32,
     pub resigned: bool,
     pub produced: u64,
@@ -81,32 +81,54 @@ pub struct Validator {
 }
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct LastBlock {
-    pub hash: String,
-    pub number: u64,
+    pub id: String,
+    pub height: u64,
     pub timestamp: u64,
+}
+
+impl Validator {
+    /// A row of the API's /delegates.
+    pub fn read(v: &Value) -> Option<Validator> {
+        let text = |v: &Value| v.as_str().map(String::from);
+        let last = &v["blocks"]["last"];
+        let resigned = v["isResigned"].as_bool().unwrap_or(false);
+        Some(Validator {
+            address: text(&v["address"])?,
+            public_key: text(&v["publicKey"])?,
+            username: text(&v["username"])?,
+            votes: num(&v["votes"])?.to_string(),
+            voters: None,
+            rank: if resigned { 0 } else { v["rank"].as_u64().unwrap_or(0) as u32 },
+            resigned,
+            produced: v["blocks"]["produced"].as_u64().unwrap_or(0),
+            fees: num(&v["forged"]["fees"])?.to_string(),
+            rewards: num(&v["forged"]["rewards"])?.to_string(),
+            last: last["height"].as_u64().map(|height| LastBlock { id: text(&last["id"]).unwrap_or_default(), height, timestamp: last["timestamp"]["unix"].as_u64().unwrap_or(0) * 1000 }),
+        })
+    }
 }
 
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use serde_json::json;
 
-    pub fn block(number: u64, proposer: &str, round: u32) -> Block {
-        Block {
-            hash: format!("h{number}"), number, parent_hash: format!("h{}", number - 1), proposer: proposer.into(), username: None, round,
-            reward: "2".into(), fee: "0".into(), gas_used: 0, timestamp: number * 8000, transactions_count: 0, payload_size: 0, exact: true,
-        }
+    /// A block of an 8 s chain: height 10 is in slot 10 unless told otherwise.
+    pub fn block(height: u64, generator: &str, slot: u64) -> Block {
+        let unix = 1_490_101_200 + slot * 8;
+        Block::read(json!({ "id": format!("id{height}"), "height": height, "previous": format!("id{}", height - 1), "forged": { "reward": "2", "fee": "1" },
+            "generator": { "publicKey": generator }, "transactions": 0, "confirmations": 5, "timestamp": { "epoch": slot * 8, "unix": unix, "human": "" } })).unwrap()
     }
 
     #[test]
-    fn misses_are_the_turns_before_the_proposer() {
-        let r = RoundRec { start: 10, list: ["a", "b", "c", "d"].map(String::from).to_vec() };
-        let who = |p, round| misses(&block(11, p, round), &r).into_iter().map(|m| (m.k, m.address)).collect::<Vec<_>>();
-        assert_eq!(who("c", 0), vec![]);
-        assert_eq!(who("c", 2), vec![(0, "a".into()), (1, "b".into())]);
-        assert_eq!(who("a", 2), vec![(0, "c".into()), (1, "d".into())]); // wraps
-        assert_eq!(who("b", 5).len(), 5); // more misses than validators
-        assert_eq!(who("b", 5)[4].1, "a");
-        assert_eq!(who("x", 2), vec![]);
-        assert!(r.has(10) && r.has(13) && !r.has(14) && !r.has(9));
+    fn reads_the_api_shape() {
+        let b = block(10, "a", 10);
+        assert_eq!((b.height, b.reward, b.fee, b.ms), (10, 2, 1, 1_490_101_280_000));
+        assert!(b.body.get("confirmations").is_none());
+        let t = b.tx(json!({ "id": "t", "confirmations": 0 }));
+        assert_eq!((&t["height"], &t["timestamp"]["epoch"], t.get("confirmations")), (&json!(10), &json!(80), None));
+        assert!(Block::read(json!({ "id": "x" })).is_none() && Block::read(json!(null)).is_none());
+        let v = Validator::read(&json!({ "username": "n", "address": "A", "publicKey": "02", "votes": "5", "rank": 60, "isResigned": true, "blocks": { "produced": 0 }, "forged": { "fees": "0", "rewards": "0" } })).unwrap();
+        assert_eq!((v.rank, v.last), (0, None));
     }
 }

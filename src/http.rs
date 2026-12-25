@@ -46,6 +46,7 @@ pub fn router(web: Arc<Web>) -> Router {
         .route("/v1/blocks/{id}", get(block))
         .route("/v1/transactions", get(transactions))
         .route("/v1/transactions/{hash}", get(transaction))
+        .route("/v1/validators", get(validators))
         .route("/v1/missed", get(missed))
         .route("/v1/health", get(health))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "Not found") })
@@ -224,7 +225,16 @@ impl Page {
     }
 }
 fn is_address(a: &str) -> bool {
-    a.len() == 42 && a.starts_with("0x") && a[2..].bytes().all(|b| b.is_ascii_hexdigit())
+    a.len() == 34 && a.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+fn is_key(k: &str) -> bool {
+    k.len() == 66 && k.bytes().all(|b| b.is_ascii_hexdigit())
+}
+/// Whether a block is deep enough that no fork will take it back.
+fn settled(w: &Web) -> impl Fn(u64) -> &'static str {
+    let c = w.app.core();
+    let top = c.height().saturating_sub(c.net.seats);
+    move |height| if height < top { FIXED } else { LIVE }
 }
 
 /// `from`: the first block the database has. `next`: pass it as `before` for the next page; null
@@ -234,27 +244,38 @@ async fn blocks(State(w): State<Arc<Web>>, p: Asked<Page>, h: HeaderMap) -> Resp
     let before = match p.before.as_deref().map(str::parse::<u64>) {
         None => i64::MAX as u64,
         Some(Ok(n)) if n <= i64::MAX as u64 => n,
-        _ => return error(StatusCode::BAD_REQUEST, "before must be a block number"),
+        _ => return error(StatusCode::BAD_REQUEST, "before must be a height"),
     };
-    if p.proposer.as_deref().is_some_and(|a| !is_address(a)) {
-        return error(StatusCode::BAD_REQUEST, "proposer must be an address");
+    if p.proposer.as_deref().is_some_and(|a| !is_key(a)) {
+        return error(StatusCode::BAD_REQUEST, "proposer must be a public key");
     }
-    let (limit, proposer) = (p.limit(), p.proposer.as_deref().map(crate::abi::checksum));
+    let (limit, proposer) = (p.limit(), p.proposer.as_deref().map(str::to_ascii_lowercase));
     w.read(&h, move |db| {
         let list = db.blocks(before, limit, proposer.as_deref())?;
-        let next = list.last().filter(|_| list.len() == limit as usize).map(|b| b.number);
+        let next = list.last().filter(|_| list.len() == limit as usize).and_then(|b| b["height"].as_u64());
         Ok(Some((LIVE, json!({ "from": db.range()?.map(|r| r.0), "next": next, "data": list }))))
     })
     .await
 }
 
 async fn block(State(w): State<Arc<Web>>, Path(id): Path<String>, h: HeaderMap) -> Response {
-    let id = id.trim_start_matches("0x").to_ascii_lowercase();
+    let (id, cache, net) = (id.to_ascii_lowercase(), settled(&w), w.app.core().net.clone());
     w.read(&h, move |db| {
         let Some(f) = db.block(&id)? else { return Ok(None) };
-        let missed: Vec<String> = db.missed_at(f.block.number)?.into_iter().map(|m| m.address).collect();
-        let round = db.round_of(f.block.number)?.map(|r| r.0);
-        Ok(Some((if f.block.exact { FIXED } else { LIVE }, json!({ "block": f.block, "transactions": f.txs, "missed": missed, "round": round }))))
+        let n = f.block.height;
+        let missed: Vec<String> = db.missed_at(n)?.into_iter().map(|m| m.validator).collect();
+        Ok(Some((cache(n), json!({ "block": f.block.body, "transactions": f.txs, "missed": missed, "round": net.round(n) }))))
+    })
+    .await
+}
+
+/// Every validator there is, by rank.
+async fn validators(State(w): State<Arc<Web>>, h: HeaderMap) -> Response {
+    let app = w.app.clone();
+    w.read(&h, move |_| {
+        let c = app.core();
+        let rows = json!(c.ranked());
+        Ok((!c.validators.is_empty()).then(|| (LIVE, json!({ "position": c.position(), "data": rows }))))
     })
     .await
 }
@@ -269,7 +290,7 @@ async fn transactions(State(w): State<Arc<Web>>, p: Asked<Page>, h: HeaderMap) -
     if p.address.as_deref().is_some_and(|a| !is_address(a)) {
         return error(StatusCode::BAD_REQUEST, "address must be an address");
     }
-    let (limit, address) = (p.limit(), p.address.as_deref().map(str::to_ascii_lowercase));
+    let (limit, address) = (p.limit(), p.address.clone());
     w.read(&h, move |db| {
         let (list, early) = db.txs(before, limit, PAGE_BYTES, address.as_deref())?;
         let next = list.last().filter(|_| early || list.len() == limit as usize).map(|t| format!("{}-{}", t.0, t.1));
@@ -279,9 +300,9 @@ async fn transactions(State(w): State<Arc<Web>>, p: Asked<Page>, h: HeaderMap) -
     .await
 }
 
-async fn transaction(State(w): State<Arc<Web>>, Path(hash): Path<String>, h: HeaderMap) -> Response {
-    let hash = hash.trim_start_matches("0x").to_ascii_lowercase();
-    w.read(&h, move |db| Ok(db.tx(&hash)?.map(|t| (FIXED, json!({ "data": t }))))).await
+async fn transaction(State(w): State<Arc<Web>>, Path(id): Path<String>, h: HeaderMap) -> Response {
+    let (id, cache) = (id.to_ascii_lowercase(), settled(&w));
+    w.read(&h, move |db| Ok(db.tx(&id)?.map(|t| (cache(t["height"].as_u64().unwrap_or(u64::MAX)), json!({ "data": t }))))).await
 }
 
 #[derive(Deserialize)]
@@ -296,7 +317,7 @@ async fn missed(State(w): State<Arc<Web>>, q: Asked<Days>, h: HeaderMap) -> Resp
     w.read(&h, move |db| {
         let mut by = std::collections::BTreeMap::<String, (u64, u64)>::new();
         for m in db.missed_since(since)? {
-            let e = by.entry(m.address).or_default();
+            let e = by.entry(m.validator).or_default();
             *e = (e.0 + 1, m.ms);
         }
         let data: Value = by.into_iter().map(|(a, (n, last))| (a, json!({ "missed": n, "last": last }))).collect::<serde_json::Map<_, _>>().into();
@@ -308,7 +329,7 @@ async fn missed(State(w): State<Arc<Web>>, q: Asked<Days>, h: HeaderMap) -> Resp
 async fn health(State(w): State<Arc<Web>>) -> Response {
     let (open, peak) = w.visitors.count();
     let c = w.app.core();
-    let age = c.tip.as_ref().map(|b| now_ms().saturating_sub(b.timestamp) / 1000);
+    let age = c.tip.as_ref().map(|b| now_ms().saturating_sub(b.ms) / 1000);
     let ok = c.round.is_some() && age.is_some_and(|a| a < 90);
     let body = json!({
         "ok": ok,

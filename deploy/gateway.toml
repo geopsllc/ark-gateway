@@ -1,6 +1,5 @@
 listen = "127.0.0.1:8470"
-rpc = "http://127.0.0.1:4008/api"
-rest = "https://testnet.mainsailhq.com/api"
+api = "http://127.0.0.1:4003/api"
 data = "/var/lib/ark-gateway"
 poll_ms = 100
 keep_days = 30

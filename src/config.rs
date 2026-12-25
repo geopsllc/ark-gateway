@@ -5,8 +5,7 @@ use std::{net::SocketAddr, path::PathBuf};
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub listen: SocketAddr,
-    pub rpc: String,
-    pub rest: String,
+    pub api: String,
     pub data: PathBuf,
     #[serde(default = "poll_ms")]
     pub poll_ms: u64,

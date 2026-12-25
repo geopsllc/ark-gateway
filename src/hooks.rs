@@ -1,29 +1,24 @@
-//! The node's webhooks: registers them, and receives blocks and transaction receipts.
+//! The node's webhook: registers it, and hears of new blocks.
 use crate::config::Webhook;
-use crate::ingest::{log, App};
-use crate::model::FullBlock;
-use crate::source::{bare, block_from_node, tx_from_node, Res};
+use crate::ingest::{log, News};
+use crate::source::Res;
 use axum::{body::Bytes, extract::{DefaultBodyLimit, State}, http::{header::AUTHORIZATION, HeaderMap, StatusCode}, routing::post, Router};
 use serde_json::{json, Value};
-use std::{collections::HashMap, path::PathBuf, sync::{Arc, Mutex}, time::Duration};
+use std::{path::PathBuf, sync::{Arc, Mutex}, time::Duration};
 use tokio::{sync::mpsc, time::sleep};
 
-const EVENTS: [&str; 2] = ["block.applied", "transaction.applied"];
-/// receipts come as events of their own, sent just before the block
-const RECEIPT_WAIT_MS: u64 = 400;
+const EVENTS: [&str; 1] = ["block.applied"];
 
 pub struct Hooks {
-    app: Arc<App>,
-    out: mpsc::Sender<FullBlock>,
+    out: mpsc::Sender<News>,
     /// (event, id, token)
     known: Mutex<Vec<(String, String, String)>>,
-    receipts: Mutex<HashMap<String, Value>>,
 }
 
-pub async fn serve(cfg: Webhook, file: PathBuf, app: Arc<App>, out: mpsc::Sender<FullBlock>) -> Res<()> {
+pub async fn serve(cfg: Webhook, file: PathBuf, out: mpsc::Sender<News>) -> Res<()> {
     let known = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let st = Arc::new(Hooks { app, out, known: Mutex::new(known), receipts: Mutex::default() });
-    let router = Router::new().route("/", post(receive)).layer(DefaultBodyLimit::max(64 << 20)).with_state(st.clone());
+    let st = Arc::new(Hooks { out, known: Mutex::new(known) });
+    let router = Router::new().route("/", post(receive)).layer(DefaultBodyLimit::max(16 << 20)).with_state(st.clone());
     let l = tokio::net::TcpListener::bind(cfg.listen).await.map_err(|e| format!("webhook port: {e}"))?;
     tokio::spawn(async move { axum::serve(l, router).await });
     tokio::spawn(async move {
@@ -86,56 +81,14 @@ fn save(file: &PathBuf, data: &[u8]) -> std::io::Result<()> {
 
 async fn receive(State(st): State<Arc<Hooks>>, headers: HeaderMap, body: Bytes) -> StatusCode {
     let token = headers.get(AUTHORIZATION).and_then(|h| h.to_str().ok()).unwrap_or("");
-    let Some(event) = st.known.lock().unwrap().iter().find(|k| sent(&k.2) == Some(token)).map(|k| k.0.clone()) else { return StatusCode::UNAUTHORIZED };
-    let Ok(mut v) = serde_json::from_slice::<Value>(&body) else { return StatusCode::BAD_REQUEST };
-    let data = v["data"].take();
-    if event == "transaction.applied" {
-        let mut r = st.receipts.lock().unwrap();
-        if r.len() > 1000 {
-            r.clear(); // blocks that never came
-        }
-        r.insert(bare(&data["hash"]), data["receipt"].clone());
-        return StatusCode::OK;
+    if !st.known.lock().unwrap().iter().any(|k| sent(&k.2) == Some(token)) {
+        return StatusCode::UNAUTHORIZED;
     }
-    if block_from_node(&data).is_none() {
-        log("webhooks: unreadable block");
-        return StatusCode::BAD_REQUEST;
-    }
-    // answer the node at once; it gives up after 1.5 s
-    tokio::spawn(async move {
-        if let Err(e) = finish(&st, data).await {
-            log(format!("webhooks: {e}"));
-        }
-    });
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else { return StatusCode::BAD_REQUEST };
+    let (Some(height), Some(id)) = (v["data"]["height"].as_u64(), v["data"]["id"].as_str()) else { return StatusCode::BAD_REQUEST };
+    // a full queue means the next one will do: it leads to all blocks before it
+    let _ = st.out.try_send((height, id.into()));
     StatusCode::OK
-}
-
-async fn finish(st: &Hooks, data: Value) -> Res<()> {
-    let mut block = block_from_node(&data).ok_or("unreadable block")?;
-    let mut txs = data["transactions"].as_array().cloned().unwrap_or_default();
-    let hashes: Vec<String> = txs.iter().map(|t| bare(&t["hash"])).collect();
-    let mut got: Vec<Option<Value>> = vec![None; hashes.len()];
-    for waited in 0.. {
-        {
-            let mut r = st.receipts.lock().unwrap_or_else(|e| e.into_inner());
-            for (h, g) in hashes.iter().zip(&mut got).filter(|(_, g)| g.is_none()) {
-                *g = r.remove(h).filter(Value::is_object);
-            }
-        }
-        if got.iter().all(Option::is_some) || waited * 20 >= RECEIPT_WAIT_MS {
-            break;
-        }
-        sleep(Duration::from_millis(20)).await;
-    }
-    if got.iter().any(Option::is_none) {
-        got = st.app.rpc.receipts(&hashes).await?.into_iter().map(Some).collect();
-    }
-    for (t, r) in txs.iter_mut().zip(got) {
-        t["receipt"] = r.unwrap_or_default();
-    }
-    block.transactions_count = txs.len() as u32;
-    let txs = txs.iter().map(|t| tx_from_node(t, &block)).collect();
-    st.out.send(FullBlock { block, txs }).await.map_err(|_| "stopped".to_string())
 }
 
 #[cfg(test)]

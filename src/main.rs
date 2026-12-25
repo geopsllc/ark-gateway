@@ -1,4 +1,3 @@
-mod abi;
 mod cli;
 mod config;
 mod core;
@@ -7,6 +6,7 @@ mod hooks;
 mod http;
 mod ingest;
 mod model;
+mod order;
 mod source;
 mod visitors;
 
@@ -34,46 +34,40 @@ async fn run(path: &str) -> Result<(), String> {
     let file = cfg.data.join("gateway.db");
     let open = || db::Db::open(&file).map_err(|e| format!("{}: {e}", file.display()));
     let store = open()?;
-    let rest = source::Rest::new(&cfg.rest);
+    let api = source::Api::new(&cfg.api);
 
-    // The chain is known by its genesis block; another one means the testnet was reset. With REST
-    // down, the stored chain is taken as is.
-    let known = store.meta("genesis").ok().flatten().and_then(|s| Some((s.split_once(' ')?.0.parse().ok()?, s.split_once(' ')?.1.to_string())));
-    let genesis: (u64, String) = loop {
-        match (rest.genesis().await, &known) {
-            (Ok(g), _) => break g,
-            (Err(e), Some(k)) => {
-                log(e);
-                break k.clone();
-            }
-            (Err(e), None) => {
+    // another network's blocks are of no use
+    let net = loop {
+        match api.network().await {
+            Ok(n) => break n,
+            Err(e) => {
                 log(e);
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
         }
     };
-    if known.as_ref() != Some(&genesis) {
-        store.wipe().and_then(|_| store.set_meta("genesis", &format!("{} {}", genesis.0, genesis.1))).map_err(|e| e.to_string())?;
+    if store.meta("nethash").ok().flatten().as_deref() != Some(&net.nethash) {
+        store.wipe().and_then(|_| store.set_meta("nethash", &net.nethash)).map_err(|e| e.to_string())?;
     }
 
     let app = Arc::new(App {
-        core: Mutex::new(core::Core::new(store, genesis.clone()).map_err(|e| e.to_string())?),
-        rpc: source::Rpc::new(&cfg.rpc),
-        rest,
+        core: Mutex::new(core::Core::new(store, net).map_err(|e| e.to_string())?),
+        api,
         poll_ms: cfg.poll_ms,
         keep_ms: cfg.keep_days * 86_400_000,
         max_db: cfg.max_db_mb << 20,
-        names: Default::default(),
+        orders: Default::default(),
+        stale: Default::default(),
+        recount: Default::default(),
     });
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     if let Some(w) = cfg.webhook.clone() {
-        hooks::serve(w, cfg.data.join("webhooks.json"), app.clone(), tx.clone()).await?;
+        hooks::serve(w, cfg.data.join("webhooks.json"), tx.clone()).await?;
     }
     // any of these ending is a bug: stop, so the service manager starts it again
     let live = tokio::spawn(ingest::run(app.clone(), rx));
-    let confirm = tokio::spawn(ingest::confirm(app.clone()));
     let fill = tokio::spawn(ingest::backfill(app.clone()));
-    let names = tokio::spawn(ingest::directory(app.clone(), genesis.1));
+    let voters = tokio::spawn(ingest::voters(app.clone()));
 
     let web = Arc::new(http::Web::new(app, open()?, visitors::Visitors::new(cfg.max_streams, cfg.visitor_streams)));
     let l = listener(cfg.listen).map_err(|e| format!("{}: {e}", cfg.listen))?;
@@ -83,9 +77,8 @@ async fn run(path: &str) -> Result<(), String> {
     let _keep = tx; // without webhooks the channel must stay open
     tokio::select! {
         _ = live => Err("the live loop stopped".into()),
-        _ = confirm => Err("the confirm task stopped".into()),
         _ = fill => Err("the history task stopped".into()),
-        _ = names => Err("the directory task stopped".into()),
+        _ = voters => Err("the voter task stopped".into()),
         r = server => Err(format!("web server stopped: {r:?}")),
         _ = term.recv() => Ok(()),
         _ = tokio::signal::ctrl_c() => Ok(()),

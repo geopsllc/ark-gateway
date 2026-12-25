@@ -1,13 +1,13 @@
 # Tests and builds every push for x86_64 Linux, and installs the build on a real machine.
-# A tag like v0.1.0 (matching Cargo.toml) also publishes it as a release, which install.sh
+# A tag like core-v0.1.0 (matching Cargo.toml) also publishes it as a release, which install.sh
 # and `ark-gateway update` download.
 # Actions are pinned to a commit, so a moved tag cannot change what goes into a release.
 name: Build
 
 on:
   push:
-    branches: [mainsail]
-    tags: ["v*"]
+    branches: [corev3]
+    tags: ["core-v*"]
   pull_request:
   workflow_dispatch:
 
@@ -27,7 +27,7 @@ jobs:
       - name: Tag matches Cargo.toml
         if: github.ref_type == 'tag'
         run: |
-          want=v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          want=core-v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           [ "$GITHUB_REF_NAME" = "$want" ] || { echo "the tag is $GITHUB_REF_NAME, Cargo.toml says $want"; exit 1; }
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: bash -n install.sh && bash -n tools/build-linux.sh
@@ -49,7 +49,7 @@ jobs:
           name: ark-gateway-linux-x86_64
           path: dist/ark-gateway-linux-x86_64.tar.gz*
 
-  # needs the public testnet, so a release does not wait for it
+  # needs the public API, so a release does not wait for it
   install:
     needs: build
     runs-on: ubuntu-24.04
@@ -63,7 +63,7 @@ jobs:
           sha256sum -c ark-gateway-linux-x86_64.tar.gz.sha256
           tar -xzf ark-gateway-linux-x86_64.tar.gz
           # no node here: the public one, without webhooks
-          sed -i 's#^rpc = .*#rpc = "https://testnet.mainsailhq.com/rpc/api"#; s/^poll_ms = .*/poll_ms = 1000/; /^\[webhook\]/,$d' ark-gateway/gateway.toml
+          sed -i 's#^api = .*#api = "https://api.ark.io/api"#; s/^poll_ms = .*/poll_ms = 1000/; s/^keep_days = .*/keep_days = 2/; /^\[webhook\]/,$d' ark-gateway/gateway.toml
           sudo ./install.sh --from ark-gateway
           sudo ark-gateway restart
           ark-gateway status --json
@@ -84,4 +84,4 @@ jobs:
           name: ark-gateway-linux-x86_64
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" ark-gateway-linux-x86_64.tar.gz* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" ark-gateway-linux-x86_64.tar.gz* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --latest=false

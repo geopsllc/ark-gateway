@@ -1,5 +1,5 @@
 [Unit]
-Description=ARK Mainsail gateway
+Description=ARK Core v3 gateway
 After=network-online.target
 Wants=network-online.target
 

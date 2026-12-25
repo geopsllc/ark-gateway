@@ -5,12 +5,14 @@ use std::{io::Write, process::{Command, Stdio}, time::Duration};
 
 pub const CONFIG: &str = "/etc/ark-gateway.toml";
 const REPO: &str = "geopsllc/ark-gateway";
+/// this branch's releases; the repository's others are for Mainsail
+const TAG: &str = "core-v";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const HELP: &str = "\
 ark-gateway status [--json]         health, node, history and streams (--json for monitoring)
 ark-gateway start | stop | restart  control the service
 ark-gateway logs [-f] [-n 50]       the service log
-ark-gateway update                  install the newest release (--version v0.1.0 for another one)
+ark-gateway update                  install the newest release (--version core-v0.1.0 for another one)
 ark-gateway update --check [--json] only say whether there is one
 ark-gateway run [FILE]              run in the foreground
 ark-gateway version
@@ -47,7 +49,7 @@ pub async fn run(args: &[String]) -> Res {
         },
         ("update", ["--check", "--json"]) => {
             let t = newest().await?;
-            Ok(println!("{}", json!({ "installed": VERSION, "latest": t.trim_start_matches('v'), "newer": numbers(&t) > numbers(VERSION) })))
+            Ok(println!("{}", json!({ "installed": VERSION, "latest": t.trim_start_matches(TAG), "newer": numbers(&t) > numbers(VERSION) })))
         }
         ("version" | "--version" | "-V", []) => Ok(println!("ark-gateway {VERSION}")),
         ("help" | "--help" | "-h", _) => Ok(println!("{HELP}")),
@@ -77,8 +79,9 @@ fn service() -> Value {
 
 /// Everything a monitor needs. Times are Unix ms; what is not known is null.
 async fn report(cfg: &Config) -> Value {
-    let rpc = source::Rpc::new(&cfg.rpc);
-    let (h, node, recent) = tokio::join!(health(cfg), rpc.tip(), ask(cfg, "/v1/blocks?limit=5"));
+    let api = source::Api::new(&cfg.api);
+    let tip = async { api.last().await.map(|b| b.height) };
+    let (h, node, recent) = tokio::join!(health(cfg), tip, ask(cfg, "/v1/blocks?limit=5"));
     describe(cfg, service(), h, node, recent)
 }
 
@@ -99,7 +102,7 @@ fn describe(cfg: &Config, service: Value, h: Option<Value>, node: Result<u64, St
         Ok(n) if up && n.abs_diff(h["block"].as_u64().unwrap_or(0)) > 3 => problems.push(format!("the node is at block {n}, the gateway at {}", h["block"])),
         Ok(_) => {}
     }
-    if up && cfg.webhook.is_some() && h["source"] == "rpc" {
+    if up && cfg.webhook.is_some() && h["source"] == "poll" {
         problems.push("the last block was polled, not pushed by the node".into());
     }
     if up && h["version"] != VERSION {
@@ -108,7 +111,7 @@ fn describe(cfg: &Config, service: Value, h: Option<Value>, node: Result<u64, St
     if h["streams"].as_u64().zip(h["streams_max"].as_u64()).is_some_and(|(n, max)| n >= max) {
         problems.push("all streams are taken".into());
     }
-    let recent: Vec<Value> = recent.iter().flat_map(|r| r["data"].as_array().into_iter().flatten()).map(|b| json!({ "number": b["number"], "at": b["timestamp"], "proposer": b["proposer"], "username": b["username"], "transactions": b["transactionsCount"] })).collect();
+    let recent: Vec<Value> = recent.iter().flat_map(|r| r["data"].as_array().into_iter().flatten()).map(|b| json!({ "number": b["height"], "at": b["timestamp"]["unix"].as_u64().map(|s| s * 1000), "proposer": b["generator"]["publicKey"], "username": b["generator"]["username"], "transactions": b["transactions"] })).collect();
     json!({
         "ok": !broken,
         "problems": problems,
@@ -204,23 +207,22 @@ fn logs(args: &[&str]) -> Res {
 }
 
 fn numbers(tag: &str) -> Option<[u32; 3]> {
-    let n: Vec<u32> = tag.trim_start_matches('v').split('.').map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    let n: Vec<u32> = tag.trim_start_matches(TAG).split('.').map(|p| p.parse().ok()).collect::<Option<_>>()?;
     n.try_into().ok()
 }
 
+/// GitHub's own "latest" is the newest of all branches.
 async fn newest() -> Res<String> {
-    let r = source::client(20).get(format!("https://api.github.com/repos/{REPO}/releases/latest")).send().await.map_err(|e| e.to_string())?;
-    if r.status() == 404 {
-        return Err("there is no release yet".into());
-    }
+    let r = source::client(20).get(format!("https://api.github.com/repos/{REPO}/releases?per_page=50")).send().await.map_err(|e| e.to_string())?;
     let r: Value = r.error_for_status().map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())?;
-    Ok(r["tag_name"].as_str().unwrap_or_default().into())
+    let tags = r.as_array().into_iter().flatten().filter_map(|r| r["tag_name"].as_str()).filter(|t| t.starts_with(TAG));
+    tags.max_by_key(|t| numbers(t)).map(String::from).ok_or_else(|| "there is no release yet".into())
 }
 
 /// Runs the installer of that release: the same path as a first install.
 async fn install(tag: &str) -> Res {
     if numbers(tag).is_none() {
-        return Err(format!("{tag} is not a release like v0.1.0"));
+        return Err(format!("{tag} is not a release like {TAG}0.1.0"));
     }
     let script = source::client(20).get(format!("https://raw.githubusercontent.com/{REPO}/{tag}/install.sh")).send().await.map_err(|e| e.to_string())?;
     let script = script.error_for_status().map_err(|e| e.to_string())?.bytes().await.map_err(|e| e.to_string())?;
@@ -234,9 +236,9 @@ mod tests {
     #[test]
     fn releases_compare_by_number() {
         use super::numbers;
-        assert!(numbers("v0.10.0") > numbers("0.9.9"));
-        assert_eq!(numbers("v1.2.3"), Some([1, 2, 3]));
-        for bad in ["", "v1.2", "v1.2.3-rc1", "main", "v1.2.3/../x"] {
+        assert!(numbers("core-v0.10.0") > numbers("0.9.9"));
+        assert_eq!(numbers("core-v1.2.3"), Some([1, 2, 3]));
+        for bad in ["", "v1.2", "core-v1.2.3-rc1", "main", "v1.2.3", "core-v1.2.3/../x"] {
             assert_eq!(numbers(bad), None);
         }
     }
@@ -244,7 +246,7 @@ mod tests {
     #[test]
     fn a_report_names_what_is_wrong() {
         use super::*;
-        let cfg: Config = toml::from_str("listen='127.0.0.1:1'\nrpc='x'\nrest='x'\ndata='x'\n[webhook]\nlisten='127.0.0.1:2'\nnode='x'").unwrap();
+        let cfg: Config = toml::from_str("listen='127.0.0.1:1'\napi='x'\ndata='x'\n[webhook]\nlisten='127.0.0.1:2'\nnode='x'").unwrap();
         let up = json!({ "ok": true, "version": VERSION, "block": 100, "source": "webhook", "streams": 1, "streams_max": 100 });
         let on = json!({ "state": "active" });
         let r = describe(&cfg, on.clone(), Some(up.clone()), Ok(100), None);
@@ -253,7 +255,7 @@ mod tests {
         let r = describe(&cfg, json!({ "state": "inactive" }), None, Err("x".into()), None);
         assert_eq!((&r["ok"], &r["block"]["number"], r["problems"].as_array().unwrap().len()), (&json!(false), &Value::Null, 3));
         // worth a line, but the gateway itself works
-        let polled = json!({ "ok": true, "version": "0.0.1", "block": 100, "source": "rpc", "streams": 100, "streams_max": 100 });
+        let polled = json!({ "ok": true, "version": "0.0.1", "block": 100, "source": "poll", "streams": 100, "streams_max": 100 });
         let r = describe(&cfg, on, Some(polled), Ok(110), None);
         assert_eq!((&r["ok"], r["problems"].as_array().unwrap().len()), (&json!(true), 4));
     }

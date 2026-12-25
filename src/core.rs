@@ -1,8 +1,7 @@
 //! The gateway's picture of the chain: tip, running round, validators, and the events it sends.
-use crate::abi::ContractValidator;
 use crate::db::Db;
-use crate::model::{Block, FullBlock, LastBlock, RoundRec, Validator};
-use crate::source::{bare, num, text};
+use crate::model::{Block, FullBlock, LastBlock, Validator};
+use crate::order::{Miss, Network};
 use bytes::Bytes;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -10,7 +9,6 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
-pub const BLOCK_MS: u64 = 8000;
 /// events kept for clients that reconnect (over an hour of blocks)
 const RING: usize = 1500;
 /// and their size together: full blocks are megabytes each
@@ -19,6 +17,8 @@ const RECENT_BLOCKS: u32 = 100;
 const RECENT_TXS: u32 = 50;
 const RECENT_TXS_BYTES: usize = 1 << 20;
 const DAY_MS: u64 = 86_400_000;
+/// validators in the snapshot, by rank; the rest are in /v1/validators
+pub const TOP: u32 = 100;
 
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
@@ -32,23 +32,19 @@ pub struct Event {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Round {
     pub number: u64,
-    pub rec: RoundRec,
-    /// turn (index in the list) that opens the next block, once a block has shown where the rotation is
-    pub next: Option<usize>,
-    /// where the list starts in the contract's own order, which the next round's rotation continues
-    pub shift: Option<usize>,
+    /// public keys: the slot's validator is order[slot % seats]
+    pub order: Vec<String>,
 }
 
 pub struct Core {
     pub db: Db,
-    pub genesis: u64,
-    /// Changes when a testnet is reset, even if the number does not.
-    genesis_hash: String,
+    pub net: Network,
     pub tip: Option<Block>,
     pub supply: Option<(u64, u128)>,
     pub round: Option<Round>,
+    /// by public key
     pub validators: BTreeMap<String, Validator>,
-    /// lowest block stored, once the backfill has begun
+    /// lowest block stored
     pub lo: u64,
     pub source: &'static str,
     /// for the status: when this run began, how late the last live block was, how many came each way
@@ -73,23 +69,18 @@ pub enum Next {
     Gone,
 }
 
-fn rotate(list: &[String], by: usize) -> Vec<String> {
-    let n = list.len();
-    (0..n).map(|i| list[(by + i) % n].clone()).collect()
-}
-
 impl Core {
-    pub fn new(db: Db, (genesis, genesis_hash): (u64, String)) -> rusqlite::Result<Core> {
-        let tip = match db.range()? {
+    pub fn new(db: Db, net: Network) -> rusqlite::Result<Core> {
+        let range = db.range()?;
+        let tip = match range {
             Some((_, hi)) => db.block(&hi.to_string())?.map(|f| f.block),
             None => None,
         };
         Ok(Core {
-            lo: db.range()?.map_or(0, |r| r.0),
+            lo: range.map_or(0, |r| r.0),
             round: None,
             db,
-            genesis,
-            genesis_hash,
+            net,
             started: now_ms(),
             lag_ms: None,
             pushed: 0,
@@ -108,11 +99,11 @@ impl Core {
     }
 
     pub fn height(&self) -> u64 {
-        self.tip.as_ref().map_or(0, |b| b.number)
+        self.tip.as_ref().map_or(0, |b| b.height)
     }
     /// When the oldest block kept was made.
     pub fn since(&self) -> Option<u64> {
-        self.db.block(&self.lo.to_string()).ok().flatten().map(|f| f.block.timestamp)
+        self.db.time(self.lo).ok().flatten()
     }
 
     pub fn position(&self) -> String {
@@ -141,7 +132,7 @@ impl Core {
     /// The event after number `seq`. Readers come back one event at a time, so a slow one holds
     /// no more than that.
     pub fn after(&self, seq: u64) -> Next {
-        if seq >= self.seq {
+        if seq == self.seq {
             return Next::Wait;
         }
         let at = self.ring.front().and_then(|f| (seq + 1).checked_sub(f.seq));
@@ -150,246 +141,169 @@ impl Core {
 
     // ---------- blocks ----------
 
-    /// What RPC leaves out, worked out from the previous block and the rotation.
-    fn estimate(&self, b: &mut Block) {
-        let Some(tip) = self.tip.as_ref().filter(|t| t.number + 1 == b.number) else { return };
-        if b.reward.is_empty() {
-            b.reward = tip.reward.clone();
-        }
-        // RPC gives whole seconds; blocks without a miss are exactly 8 s apart
-        let due = tip.timestamp + BLOCK_MS;
-        if due / 1000 == b.timestamp / 1000 {
-            b.timestamp = due;
-            b.round = 0;
-            return;
-        }
-        // rounds 1, 2, 3 arrive 16.6, 29.2, 45.8 s after the previous block
-        let took = b.timestamp.saturating_sub(tip.timestamp);
-        let by_time = (0..60u64).take_while(|r| BLOCK_MS + 8600 * r + 2000 * r * r.saturating_sub(1) <= took + 1500).last().unwrap_or(0);
-        b.round = by_time as u32;
-        if let Some(r) = self.round.as_ref().filter(|r| r.rec.has(b.number)) {
-            if let (Some(next), Some(i)) = (r.next, r.rec.list.iter().position(|a| *a == b.proposer)) {
-                let n = r.rec.list.len();
-                let by_turn = (i + n - next) % n;
-                // a re-proposal moves the rotation without a miss, so the clock has the last word
-                if (by_turn as i64 - by_time as i64).abs() <= 1 {
-                    b.round = by_turn as u32;
-                }
-            }
-        }
-    }
-
     /// Adds the block after the tip (or the very first one). Returns false if it does not fit.
-    pub fn apply(&mut self, mut f: FullBlock, source: &'static str) -> rusqlite::Result<bool> {
-        if self.tip.as_ref().is_some_and(|t| t.number + 1 != f.block.number) {
+    pub fn apply(&mut self, f: FullBlock, misses: &[Miss], source: &'static str) -> rusqlite::Result<bool> {
+        let b = &f.block;
+        if self.tip.as_ref().is_some_and(|t| t.height + 1 != b.height || t.id != b.previous) {
             return Ok(false);
         }
-        if !f.block.exact {
-            self.estimate(&mut f.block);
-            for t in &mut f.txs {
-                t["timestamp"] = json!(f.block.timestamp);
-            }
-        }
-        let key = f.block.proposer.clone();
-        if let Some(v) = self.validators.get_mut(&key) {
-            if f.block.username.is_none() && !v.username.is_empty() {
-                f.block.username = Some(v.username.clone());
-            }
-            if v.last.as_ref().is_none_or(|l| l.number < f.block.number) {
-                let add = |a: &str, b: &str| (a.parse::<u128>().unwrap_or(0) + b.parse::<u128>().unwrap_or(0)).to_string();
+        if let Some(v) = self.validators.get_mut(&b.generator) {
+            if v.last.as_ref().is_none_or(|l| l.height < b.height) {
+                let add = |a: &str, n: u128| (a.parse::<u128>().unwrap_or(0) + n).to_string();
                 v.produced += 1;
-                v.fees = add(&v.fees, &f.block.fee);
-                v.rewards = add(&v.rewards, &f.block.reward);
-                v.last = Some(LastBlock { hash: f.block.hash.clone(), number: f.block.number, timestamp: f.block.timestamp });
+                v.fees = add(&v.fees, b.fee);
+                v.rewards = add(&v.rewards, b.reward);
+                v.last = Some(LastBlock { id: b.id.clone(), height: b.height, timestamp: b.ms });
             }
         }
-        self.db.put(std::slice::from_ref(&f))?;
-        if let Some(r) = self.round.as_mut().filter(|r| r.rec.has(f.block.number)) {
-            r.next = r.rec.list.iter().position(|a| *a == f.block.proposer).map(|i| (i + 1) % r.rec.list.len());
-        }
-        if let Some((h, s)) = self.supply.as_mut().filter(|s| s.0 < f.block.number) {
-            *h = f.block.number;
-            *s += f.block.reward.parse::<u128>().unwrap_or(0);
+        self.db.put(std::slice::from_ref(&f), misses)?;
+        if let Some((h, s)) = self.supply.as_mut().filter(|s| s.0 < b.height) {
+            *h = b.height;
+            *s += b.reward;
         }
         if self.lo == 0 {
-            self.lo = f.block.number;
+            self.lo = b.height;
         }
         self.source = source;
         match source {
             "webhook" => self.pushed += 1,
-            "rpc" => self.polled += 1,
+            "poll" => self.polled += 1,
             _ => {}
         }
-        if source != "rest" {
-            self.lag_ms = Some(now_ms().saturating_sub(f.block.timestamp));
+        if matches!(source, "webhook" | "poll") {
+            self.lag_ms = Some(now_ms().saturating_sub(b.ms));
         }
-        self.tip = Some(f.block.clone());
-        let data = self.block_json(&f)?;
+        let missed: Vec<&str> = misses.iter().map(|m| m.validator.as_str()).collect();
+        let data = json!({ "block": b.body, "transactions": f.txs, "missed": missed, "supply": self.supply.map(|s| s.1.to_string()) });
+        self.tip = Some(f.block);
         self.emit("block", data);
         Ok(true)
     }
 
-    fn block_json(&self, f: &FullBlock) -> rusqlite::Result<Value> {
-        let missed: Vec<String> = self.db.missed_at(f.block.number)?.into_iter().map(|m| m.address).collect();
-        Ok(json!({ "block": f.block, "transactions": f.txs, "missed": missed, "supply": self.supply.map(|s| s.1.to_string()) }))
-    }
-
-    /// Takes over the exact version of blocks read over RPC, and tells clients what changed.
-    pub fn confirm(&mut self, list: Vec<FullBlock>) -> rusqlite::Result<()> {
-        for f in list {
-            let Some(old) = self.db.block(&f.block.number.to_string())? else { continue };
-            if old.block.exact {
-                continue;
-            }
-            let same = Block { exact: true, payload_size: f.block.payload_size, username: f.block.username.clone(), ..old.block } == f.block && f.txs.is_empty();
-            self.db.put(std::slice::from_ref(&f))?;
-            if self.tip.as_ref().is_some_and(|t| t.number == f.block.number) {
-                self.tip = Some(f.block.clone());
-            }
-            if !same {
-                let data = self.block_json(&f)?;
-                self.emit("fix", data);
-            }
+    /// The chain took another way after block `keep`: drops what is above it. Every client's
+    /// position becomes unknown, so they all read the snapshot again. Supply, round and totals are to
+    /// be set anew.
+    pub fn rewind(&mut self, keep: u64) -> rusqlite::Result<()> {
+        self.db.cut_above(keep)?;
+        self.tip = self.db.block(&keep.to_string())?.map(|f| f.block);
+        self.lo = self.db.range()?.map_or(0, |r| r.0);
+        self.supply = None;
+        self.round = None;
+        // their totals counted the dropped blocks; voter counts can stay
+        for v in self.validators.values_mut() {
+            v.last = None;
         }
+        self.forget();
         Ok(())
     }
 
-    /// Older blocks, ending right below the lowest one stored.
-    pub fn prepend(&mut self, list: &[FullBlock]) -> rusqlite::Result<bool> {
+    /// Starts over from the tip.
+    pub fn wipe(&mut self) -> rusqlite::Result<()> {
+        self.db.wipe()?;
+        self.tip = None;
+        self.lo = 0;
+        self.forget();
+        Ok(())
+    }
+
+    fn forget(&mut self) {
+        self.run = format!("{:x}", now_ms().max(u64::from_str_radix(&self.run, 16).unwrap_or(0) + 1));
+        self.seq += 1; // no reader is here
+        self.ring.clear();
+        self.ring_bytes = 0;
+        self.snapshot = None;
+        self.live.send_replace(self.seq);
+    }
+
+    /// Older blocks, ending right below the lowest one stored, with the misses up to that one.
+    pub fn prepend(&mut self, list: &[FullBlock], misses: &[Miss]) -> rusqlite::Result<bool> {
         let (Some(a), Some(z)) = (list.first(), list.last()) else { return Ok(false) };
-        if z.block.number + 1 != self.lo || z.block.number - a.block.number + 1 != list.len() as u64 {
+        if z.block.height + 1 != self.lo || z.block.height - a.block.height + 1 != list.len() as u64 {
             return Ok(false);
         }
-        self.db.put(list)?;
-        self.lo = a.block.number;
+        self.db.put(list, misses)?;
+        self.lo = a.block.height;
         self.snapshot = None;
         Ok(true)
     }
 
     // ---------- rounds ----------
 
-    /// The round after the running one, from the contract's list. The rotation carries on where the
-    /// last round left it, unless the round size changed (then the first block shows it).
-    pub fn next_round(&mut self, raw: Vec<String>) -> rusqlite::Result<()> {
-        let Some(prev) = &self.round else { return Ok(()) };
-        let n = prev.rec.list.len();
-        let start = prev.rec.start + n as u64;
-        let shift = prev.shift.zip(prev.next).filter(|_| raw.len() == n).map(|(s, t)| (s + t) % n);
-        let rec = RoundRec { start, list: rotate(&raw, shift.unwrap_or(0)) };
-        self.set_round(Round { number: prev.number + 1, rec, next: shift.map(|_| 0), shift: Some(shift.unwrap_or(0)) })
-    }
-
-    pub fn set_round(&mut self, mut r: Round) -> rusqlite::Result<()> {
-        if let Some(b) = self.tip.as_ref().filter(|b| r.rec.has(b.number)) {
-            r.next = r.rec.list.iter().position(|a| *a == b.proposer).map(|i| (i + 1) % r.rec.list.len());
+    pub fn set_round(&mut self, r: Round) {
+        if self.round.as_ref() != Some(&r) {
+            self.round = Some(r);
+            let data = self.round_json();
+            self.emit("round", data);
         }
-        self.db.put_rounds(&[(r.number, r.rec.clone())])?;
-        self.round = Some(r);
-        let data = self.round_json();
-        self.emit("round", data);
-        Ok(())
     }
 
     fn round_json(&self) -> Value {
         match &self.round {
-            Some(r) => json!({ "number": r.number, "start": r.rec.start, "validators": r.rec.list, "next": r.next }),
+            Some(r) => json!({ "number": r.number, "start": self.net.round_start(r.number), "validators": r.order }),
             None => Value::Null,
         }
     }
 
     // ---------- validators ----------
 
-    /// Whether the block has a new validator, or another name for a known one.
-    pub fn renames(&self, txs: &[Value]) -> bool {
-        let mut logs = txs.iter().filter_map(|t| t["receipt"]["logs"].as_array()).flatten();
-        logs.any(|l| crate::abi::renamed(l).is_some_and(|(who, new)| new || self.validators.contains_key(&who)))
-    }
-
-    /// The REST directory: names, keys and totals. Totals already ahead of it here are kept.
-    /// Sends the validators that are new or have another name, and says whether there were any.
-    pub fn directory(&mut self, rows: &[Value]) -> bool {
-        let first = self.validators.is_empty();
-        let mut renamed = vec![];
-        for w in rows {
-            let a = &w["attributes"];
-            let address = crate::abi::checksum(w["address"].as_str().unwrap_or(""));
-            let big = |v: &Value| num(v).unwrap_or(0).to_string();
-            let mut v = Validator {
-                public_key: text(&w["publicKey"]),
-                username: text(&a["username"]),
-                bls: text(&a["validatorPublicKey"]),
-                votes: big(&a["validatorVoteBalance"]),
-                voters: num(&a["validatorVotersCount"]).unwrap_or(0) as u64,
-                rank: num(&a["validatorRank"]).unwrap_or(0) as u32,
-                resigned: a["validatorResigned"].as_bool().unwrap_or(false),
-                produced: num(&a["validatorProducedBlocks"]).unwrap_or(0) as u64,
-                fees: big(&a["validatorForgedFees"]),
-                rewards: big(&a["validatorForgedRewards"]),
-                last: num(&a["validatorLastBlock"]["number"]).map(|n| LastBlock {
-                    hash: bare(&a["validatorLastBlock"]["hash"]),
-                    number: n as u64,
-                    timestamp: num(&a["validatorLastBlock"]["timestamp"]).unwrap_or(0) as u64,
-                }),
-                address: address.clone(),
-            };
-            if let Some(old) = self.validators.get(&address) {
-                let height = |v: &Validator| v.last.as_ref().map_or(0, |l| l.number);
-                if height(old) > height(&v) {
-                    (v.produced, v.fees, v.rewards, v.last) = (old.produced, old.fees.clone(), old.rewards.clone(), old.last.clone());
-                }
-                (v.votes, v.voters, v.rank, v.resigned) = (old.votes.clone(), old.voters, old.rank, old.resigned);
-                if !old.bls.is_empty() {
-                    v.bls = old.bls.clone(); // the contract's, which may be newer
-                }
-                if *old == v {
-                    continue;
-                }
-            }
-            if self.validators.get(&address).is_none_or(|old| (&old.username, &old.public_key) != (&v.username, &v.public_key)) {
+    /// Rows of the node's list. Totals ahead of it here are kept, and so are ours when the node counts
+    /// a block that is still to come here. Sends the validators that
+    /// are new or have another name whole, and the votes and ranks that changed.
+    pub fn directory(&mut self, rows: Vec<Validator>) {
+        let (first, tip) = (self.validators.is_empty(), self.height());
+        let (mut renamed, mut moved) = (vec![], vec![]);
+        for mut v in rows {
+            let Some(old) = self.validators.get(&v.public_key) else {
                 renamed.push(json!(v));
+                self.validators.insert(v.public_key.clone(), v);
+                continue;
+            };
+            let height = |v: &Validator| v.last.as_ref().map_or(0, |l| l.height);
+            if height(old) > height(&v) || (height(&v) > tip && old.last.is_some()) {
+                (v.produced, v.fees, v.rewards, v.last) = (old.produced, old.fees.clone(), old.rewards.clone(), old.last.clone());
             }
-            self.validators.insert(address, v);
+            v.voters = old.voters;
+            if *old == v {
+                continue;
+            }
+            if old.username != v.username {
+                renamed.push(json!(v));
+            } else if (&old.votes, old.rank, old.resigned) != (&v.votes, v.rank, v.resigned) {
+                moved.push(votes_json(&v));
+            }
+            self.validators.insert(v.public_key.clone(), v);
             self.snapshot = None;
         }
-        if renamed.is_empty() || first {
-            return false;
+        if first {
+            return; // they are all in the snapshot
         }
-        self.emit("validators", json!(renamed));
+        for (kind, list) in [("validators", renamed), ("votes", moved)] {
+            if !list.is_empty() {
+                self.emit(kind, json!(list));
+            }
+        }
+    }
+
+    pub fn set_voters(&mut self, public_key: &str, n: u64) -> bool {
+        let Some(v) = self.validators.get_mut(public_key).filter(|v| v.voters != Some(n)) else { return false };
+        v.voters = Some(n);
+        let row = votes_json(v);
+        self.emit("votes", json!([row]));
         true
     }
 
-    /// Votes from the contract, ranked as the node ranks them (votes, then address). Sends the rows
-    /// that changed; returns true if the contract knows a validator the directory does not.
-    pub fn votes(&mut self, mut list: Vec<ContractValidator>) -> bool {
-        list.sort_by(|a, b| b.votes.cmp(&a.votes).then_with(|| a.address.to_lowercase().cmp(&b.address.to_lowercase())));
-        let (mut rank, mut unknown, mut changed) = (0, false, vec![]);
-        for c in list {
-            // imported ARK Core delegates that never registered a BLS key cannot forge
-            if c.bls.is_empty() && !self.validators.contains_key(&c.address) {
-                continue;
-            }
-            let place = if c.resigned || c.bls.is_empty() { 0 } else { rank += 1; rank };
-            let v = self.validators.entry(c.address.clone()).or_insert_with(|| {
-                unknown |= place > 0;
-                Validator { address: c.address.clone(), fees: "0".into(), rewards: "0".into(), ..Default::default() }
-            });
-            let votes = c.votes.to_string();
-            if (v.votes.as_str(), v.voters, v.rank, v.resigned) != (votes.as_str(), c.voters, place, c.resigned) || v.bls != c.bls {
-                (v.votes, v.voters, v.rank, v.resigned, v.bls) = (votes, c.voters, place, c.resigned, c.bls);
-                changed.push(json!({ "address": v.address, "votes": v.votes, "voters": v.voters, "rank": v.rank, "resigned": v.resigned, "bls": v.bls }));
-            }
-        }
-        if !changed.is_empty() {
-            self.emit("votes", json!(changed));
-        }
-        unknown
+    /// By rank, those without one last.
+    pub fn ranked(&self) -> Vec<&Validator> {
+        let mut rows: Vec<&Validator> = self.validators.values().collect();
+        rows.sort_by_key(|v| (v.rank == 0, v.rank));
+        rows
     }
 
     // ---------- snapshot ----------
 
     /// The history reaches this far back without a gap.
     pub fn covers(&self, ms: u64) -> bool {
-        self.lo == self.genesis + 1 || self.db.block(&self.lo.to_string()).ok().flatten().is_some_and(|f| self.lo > 0 && f.block.timestamp <= ms)
+        self.lo == 1 || self.since().is_some_and(|t| t <= ms)
     }
 
     /// JSON of everything a page needs to start; built once per change, at the first request.
@@ -398,21 +312,20 @@ impl Core {
             return Ok(s.clone());
         }
         let since = now_ms().saturating_sub(DAY_MS);
-        let mut rows: Vec<&Validator> = self.validators.values().collect();
-        rows.sort_by_key(|v| (v.rank == 0, v.rank, v.address.clone()));
-        let missed: Vec<Value> = self.db.missed_since(since)?.into_iter().map(|m| json!([m.height, m.k, m.ms, m.address])).collect();
+        let missed: Vec<Value> = self.db.missed_since(since)?.into_iter().map(|m| json!([m.height, m.slot, m.ms, m.validator])).collect();
         let txs: Vec<Value> = self.db.txs((i64::MAX as u64, 0), RECENT_TXS, RECENT_TXS_BYTES, None)?.0.into_iter().map(|t| t.2).collect();
         let v = json!({
             "version": 1,
             "position": self.position(),
-            "genesis": self.genesis,
-            "genesisHash": self.genesis_hash,
+            "genesis": 1,
+            "genesisHash": self.net.nethash,
             "from": self.lo,
             "supply": self.supply.map(|s| s.1.to_string()),
             "blocks": self.db.blocks(i64::MAX as u64, RECENT_BLOCKS, None)?,
             "transactions": txs,
             "round": self.round_json(),
-            "validators": rows,
+            "validators": self.ranked().into_iter().filter(|v| (1..=TOP).contains(&v.rank)).collect::<Vec<_>>(),
+            "validatorsTotal": self.validators.len(),
             "missed": { "since": since, "complete": self.covers(since), "turns": missed },
         });
         let b = Bytes::from(v.to_string());
@@ -421,102 +334,92 @@ impl Core {
     }
 }
 
+fn votes_json(v: &Validator) -> Value {
+    json!({ "publicKey": v.public_key, "address": v.address, "votes": v.votes, "voters": v.voters, "rank": v.rank, "resigned": v.resigned })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::tests::block;
+    use crate::order::tests::net;
 
-    fn full(n: u64, p: &str, round: u32) -> FullBlock {
-        FullBlock { block: block(n, p, round), txs: vec![] }
-    }
-    fn names(l: &[&str]) -> Vec<String> {
-        l.iter().map(|s| s.to_string()).collect()
-    }
     fn core() -> Core {
-        let mut c = Core::new(Db::memory(), (9, "aa".into())).unwrap();
-        c.set_round(Round { number: 1, rec: RoundRec { start: 10, list: names(&["a", "b", "c"]) }, next: None, shift: Some(0) }).unwrap();
-        c
+        Core::new(Db::memory(), net()).unwrap()
     }
-    fn rpc(n: u64, p: &str, ts: u64) -> FullBlock {
-        FullBlock { block: Block { timestamp: ts, exact: false, reward: String::new(), ..block(n, p, 0) }, txs: vec![] }
+    fn full(n: u64, g: &str) -> FullBlock {
+        FullBlock { block: block(n, g, n), txs: vec![] }
+    }
+    fn val(k: &str, votes: u64, rank: u32) -> Validator {
+        Validator { address: format!("A{k}"), public_key: k.into(), username: k.into(), votes: votes.to_string(), rank, fees: "0".into(), rewards: "0".into(), ..Default::default() }
+    }
+    fn events(c: &Core, mut at: u64) -> Vec<String> {
+        let mut out = vec![];
+        while let Next::Event(e) = c.after(at) {
+            at = e.seq;
+            out.push(String::from_utf8(e.bytes.to_vec()).unwrap());
+        }
+        out
     }
 
     #[test]
     fn blocks_must_follow_the_tip() {
         let mut c = core();
-        assert!(c.apply(full(10, "a", 0), "x").unwrap());
-        assert!(!c.apply(full(10, "a", 0), "x").unwrap());
-        assert!(!c.apply(full(12, "a", 0), "x").unwrap());
-        assert!(c.apply(full(11, "b", 0), "x").unwrap());
-        assert_eq!((c.height(), c.lo), (11, 10));
+        c.directory(vec![val("a", 5, 1)]);
+        c.supply = Some((9, 100));
+        assert!(c.apply(full(10, "a"), &[], "poll").unwrap());
+        assert!(!c.apply(full(10, "a"), &[], "poll").unwrap());
+        assert!(!c.apply(full(12, "a"), &[], "poll").unwrap());
+        let mut other = full(11, "a");
+        other.block.previous = "fork".into();
+        assert!(!c.apply(other, &[], "poll").unwrap(), "another branch");
+        assert!(c.apply(full(11, "b"), &[], "webhook").unwrap());
+        assert_eq!((c.height(), c.lo, c.supply, c.pushed, c.polled), (11, 10, Some((11, 104)), 1, 1));
+        let a = &c.validators["a"];
+        assert_eq!((a.produced, a.fees.as_str(), a.rewards.as_str(), a.last.as_ref().unwrap().height), (1, "1", "2", 10));
     }
 
     #[test]
-    fn rotation_carries_into_the_next_round() {
+    fn a_fork_drops_blocks_and_resets_every_reader() {
         let mut c = core();
-        for (n, p, r) in [(10, "a", 0), (11, "c", 1), (12, "a", 0)] {
-            c.apply(full(n, p, r), "x").unwrap();
+        c.directory(vec![val("a", 5, 1)]);
+        for n in 10..14 {
+            c.apply(full(n, "a"), &[], "poll").unwrap();
         }
-        c.next_round(names(&["d", "e", "f"])).unwrap(); // 4 turns used: 4 % 3 = 1
-        let r = c.round.clone().unwrap();
-        assert_eq!((r.number, r.rec.start, r.rec.list, r.next, r.shift), (2, 13, names(&["e", "f", "d"]), Some(0), Some(1)));
-        c.apply(full(13, "f", 1), "x").unwrap();
-        assert_eq!(c.db.missed_at(13).unwrap()[0].address, "e");
-        // another size: the rotation is unknown until a block shows it
-        c.apply(full(14, "d", 0), "x").unwrap();
-        c.apply(full(15, "e", 0), "x").unwrap();
-        c.next_round(names(&["g", "h"])).unwrap();
-        assert_eq!(c.round.as_ref().unwrap().next, None);
-        c.apply(full(16, "h", 0), "x").unwrap();
-        assert_eq!(c.round.as_ref().unwrap().next, Some(0));
-    }
-
-    #[test]
-    fn rpc_blocks_get_round_and_time_then_are_confirmed() {
-        let mut c = core();
-        c.apply(FullBlock { block: Block { timestamp: 80_736, ..block(10, "a", 0) }, txs: vec![] }, "x").unwrap();
-        c.apply(rpc(11, "b", 88_000), "x").unwrap();
-        let t = c.tip.clone().unwrap();
-        assert_eq!((t.timestamp, t.round, t.reward.as_str()), (88_736, 0, "2"));
-        // 16.6 s later and one turn further: one miss
-        c.apply(rpc(12, "a", 105_000), "x").unwrap();
-        assert_eq!(c.tip.as_ref().unwrap().round, 1);
-        assert_eq!(c.db.missed_at(12).unwrap()[0].address, "c");
-        assert_eq!(c.db.inexact().unwrap(), Some((11, 12)));
-        let before = c.seq;
-        c.confirm(vec![FullBlock { block: Block { timestamp: 88_736, ..block(11, "b", 0) }, txs: vec![] }]).unwrap();
-        assert_eq!(c.seq, before, "nothing changed, nothing sent");
-        c.confirm(vec![FullBlock { block: Block { timestamp: 105_336, ..block(12, "a", 1) }, txs: vec![] }]).unwrap();
-        assert_eq!(c.seq, before + 1);
-        assert_eq!(c.db.inexact().unwrap(), None);
-    }
-
-    #[test]
-    fn a_reproposal_is_not_a_miss() {
-        let mut c = core();
-        c.apply(full(10, "a", 0), "x").unwrap();
-        c.apply(rpc(11, "c", 88_000), "x").unwrap(); // on time, though b was skipped
-        assert_eq!(c.tip.as_ref().unwrap().round, 0);
+        let (at, position) = (c.seq, c.position());
+        assert_eq!(c.resume(&position), Some(at));
+        c.rewind(11).unwrap();
+        assert_eq!((c.height(), c.db.range().unwrap(), c.resume(&position)), (11, Some((10, 11)), None));
+        assert!(matches!(c.after(at), Next::Gone), "an open stream ends");
+        assert!(matches!(c.after(c.seq), Next::Wait));
+        let new = c.position();
+        assert!(c.apply(full(12, "a"), &[], "poll").unwrap());
+        assert_eq!(events(&c, c.resume(&new).unwrap()).len(), 1);
+        // a list from a node that is a block ahead: that block is still to be counted here
+        let mut ahead = c.validators["a"].clone();
+        (ahead.produced, ahead.last.as_mut().unwrap().height) = (99, 13);
+        let before = c.validators["a"].produced;
+        c.directory(vec![ahead]);
+        assert_eq!(c.validators["a"].produced, before);
+        // the node's totals are taken again
+        let node = Validator { produced: 7, last: Some(LastBlock { id: "x".into(), height: 12, timestamp: 0 }), ..val("a", 5, 1) };
+        c.rewind(11).unwrap();
+        c.directory(vec![node]);
+        assert_eq!(c.validators["a"].produced, 7);
     }
 
     #[test]
     fn resume_replays_or_resets() {
         let mut c = core();
         let start = c.position();
-        c.apply(full(10, "a", 0), "x").unwrap();
-        c.apply(full(11, "b", 0), "x").unwrap();
-        let count = |c: &Core, p: &str| {
-            let (mut at, mut n) = (c.resume(p)?, 0);
-            while let Next::Event(e) = c.after(at) {
-                (at, n) = (e.seq, n + 1);
-            }
-            Some(n)
-        };
+        c.apply(full(10, "a"), &[], "poll").unwrap();
+        c.apply(full(11, "b"), &[], "poll").unwrap();
+        let count = |c: &Core, p: &str| c.resume(p).map(|at| events(c, at).len());
         assert_eq!(count(&c, &start), Some(2));
         assert_eq!(count(&c, &c.position()), Some(0));
-        assert_eq!(count(&c, "other-1"), None);
-        assert_eq!(count(&c, &format!("{}-99", c.run)), None);
-        assert_eq!(count(&c, ""), None);
+        for bad in ["other-1", "", "-1", &format!("{}-99", c.run)] {
+            assert_eq!(count(&c, bad), None);
+        }
         for _ in 0..RING {
             c.emit("x", Value::Null);
         }
@@ -537,53 +440,33 @@ mod tests {
     }
 
     #[test]
-    fn new_and_renamed_validators_are_sent() {
+    fn only_what_changed_is_sent() {
         let mut c = core();
-        let row = |a: &str, name: &str| json!({ "address": format!("0x{}", a.repeat(20)), "publicKey": "02", "attributes": { "username": name, "validatorPublicKey": "aa" } });
-        assert!(!c.directory(&[row("ab", "one")]), "the first list is in the snapshot");
-        assert!(!c.directory(&[row("ab", "one")]));
-        let last = |c: &Core| match c.after(c.seq - 1) {
-            Next::Event(e) => String::from_utf8(e.bytes.to_vec()).unwrap(),
-            _ => panic!(),
-        };
-        assert!(c.directory(&[row("ab", "two"), row("cd", "")]));
-        let e = last(&c);
-        assert!(e.contains("event: validators") && e.contains("\"username\":\"two\"") && e.to_lowercase().contains(&"cd".repeat(20)));
-        assert!(c.directory(&[row("ab", ""), row("cd", "")]), "a name given up");
-        assert!(last(&c).contains(&crate::abi::checksum(&"ab".repeat(20))) && !last(&c).to_lowercase().contains(&"cd".repeat(20)));
-
-        let tx = |contract: &str, topic: &str, who: &str| [json!({ "receipt": { "logs": [{ "address": contract.to_lowercase(), "topics": [topic], "data": format!("0x{:0>64}00", who.repeat(20)) }] } })];
-        let registered = "0x61809fa303a3a57f4d70552f533f3e0b003173d424590cd4bb22a2afe000990c";
-        assert!(c.renames(&tx(crate::abi::USERNAMES, "0xdc393f1f", "ab")));
-        assert!(!c.renames(&tx(crate::abi::USERNAMES, "0xdc393f1f", "ef")), "not a validator");
-        assert!(c.renames(&tx(crate::abi::CONSENSUS, registered, "ef")));
-        assert!(!c.renames(&tx(crate::abi::CONSENSUS, "0x00", "ab")) && !c.renames(&tx("0xEe", registered, "ab")));
-        assert!(!c.renames(&[json!({ "receipt": null }), json!({ "receipt": { "logs": [{ "address": crate::abi::USERNAMES, "topics": [], "data": "0x" }] } })]));
-    }
-
-    #[test]
-    fn ranks_follow_votes() {
-        let mut c = core();
-        let v = |a: &str, votes, resigned| ContractValidator { address: a.into(), votes, fee: 0, voters: 1, resigned, bls: "k".into() };
-        assert!(c.votes(vec![v("a", 5, false), v("b", 9, true), v("c", 7, false)]));
-        let ranks = |c: &Core| c.validators.values().map(|v| v.rank).collect::<Vec<_>>();
-        assert_eq!(ranks(&c), [2, 0, 1]);
-        let seq = c.seq;
-        assert!(!c.votes(vec![v("a", 5, false), v("b", 9, true), v("c", 7, false)]));
-        assert_eq!(c.seq, seq, "no change, no event");
-        c.votes(vec![v("a", 7, false), v("b", 9, true), v("c", 7, false)]);
-        assert_eq!(ranks(&c), [1, 0, 2]);
+        c.directory(vec![val("a", 5, 1), val("b", 4, 2)]);
+        assert_eq!(c.seq, 0, "the first list is in the snapshot");
+        c.directory(vec![val("a", 5, 1), val("b", 4, 2)]);
+        assert_eq!(c.seq, 0);
+        c.directory(vec![val("a", 5, 2), val("b", 6, 1)]);
+        let e = events(&c, 0);
+        assert!(e.len() == 1 && e[0].contains("event: votes") && e[0].contains("\"rank\":2"));
+        assert!(c.set_voters("a", 3) && !c.set_voters("a", 3) && !c.set_voters("x", 3));
+        c.directory(vec![val("a", 5, 2), val("c", 0, 3), Validator { username: "new".into(), ..val("b", 6, 1) }]);
+        let e = events(&c, 2);
+        assert!(e.len() == 1 && e[0].contains("event: validators") && e[0].contains("\"publicKey\":\"c\"") && e[0].contains("\"new\"") && !e[0].contains("\"publicKey\":\"a\""));
+        assert_eq!(c.validators["a"].voters, Some(3), "kept");
+        assert_eq!(c.ranked().iter().map(|v| v.public_key.as_str()).collect::<Vec<_>>(), ["b", "a", "c"]);
     }
 
     #[test]
     fn history_grows_only_without_gaps() {
         let mut c = core();
-        c.apply(full(20, "a", 0), "x").unwrap();
-        assert!(!c.prepend(&[full(17, "a", 0), full(18, "a", 0)]).unwrap());
-        assert!(!c.prepend(&[full(17, "a", 0), full(19, "a", 0)]).unwrap());
-        assert!(c.prepend(&[full(18, "a", 0), full(19, "a", 0)]).unwrap());
-        assert_eq!(c.lo, 18);
-        assert!(c.covers(18 * 8000) && !c.covers(17 * 8000));
-        assert!(serde_json::from_slice::<Value>(&c.snapshot().unwrap()).unwrap()["blocks"][0]["number"] == 20);
+        c.apply(full(20, "a"), &[], "poll").unwrap();
+        assert!(!c.prepend(&[full(17, "a"), full(18, "a")], &[]).unwrap());
+        assert!(!c.prepend(&[full(17, "a"), full(19, "a")], &[]).unwrap());
+        let m = Miss { height: 19, slot: 18, ms: 1, validator: "z".into() };
+        assert!(c.prepend(&[full(18, "a"), full(19, "a")], &[m]).unwrap());
+        assert_eq!((c.lo, c.db.missed_at(19).unwrap().len()), (18, 1));
+        assert!(c.covers(c.net.slot_ms(18)) && !c.covers(c.net.slot_ms(17)));
+        assert!(serde_json::from_slice::<Value>(&c.snapshot().unwrap()).unwrap()["blocks"][0]["height"] == 20);
     }
 }
