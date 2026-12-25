@@ -1,10 +1,11 @@
 //! The public side: snapshot, stream and history.
-use crate::core::{now_ms, Core, Event, Resume};
+use crate::core::{now_ms, Next};
 use crate::db::Db;
 use crate::ingest::App;
+use crate::visitors::{visitor, Visitors};
 use axum::{
     body::Body,
-    extract::{Path, Query, State},
+    extract::{rejection::QueryRejection, ConnectInfo, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
@@ -14,21 +15,27 @@ use bytes::Bytes;
 use flate2::{write::GzEncoder, Compression};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{collections::VecDeque, convert::Infallible, io::Write, sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex}, time::Duration};
-use tokio::sync::broadcast::{error::RecvError, Receiver};
+use std::{convert::Infallible, io::Write, net::SocketAddr, sync::{Arc, Mutex}, time::Duration};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const HEARTBEAT: Duration = Duration::from_secs(20);
 const MAX_LIMIT: u32 = 100;
+/// transactions in one answer, by size
+const PAGE_BYTES: usize = 2 << 20;
+/// answers made at once
+const BUILDERS: usize = 4;
+/// answers held in memory at once, until their readers have them
+const SENDING_KB: u32 = 64 << 10;
 
 pub struct Web {
     pub app: Arc<App>,
     /// a connection of its own, so history reads never hold up live blocks
     pub db: Mutex<Db>,
-    pub streams: AtomicUsize,
-    pub streams_peak: AtomicUsize,
-    pub max_streams: usize,
+    pub visitors: Arc<Visitors>,
+    builders: Arc<Semaphore>,
+    sending: Arc<Semaphore>,
     /// the last snapshot, packed: (plain, gzip)
-    pub packed: Mutex<(Bytes, Bytes)>,
+    packed: Mutex<(Bytes, Bytes)>,
 }
 
 pub fn router(web: Arc<Web>) -> Router {
@@ -50,6 +57,7 @@ fn answer(status: StatusCode, cache: &'static str, body: impl Into<Body>) -> Res
     let h = r.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     r
 }
@@ -59,22 +67,28 @@ const FIXED: &str = "public, max-age=3600";
 fn error(status: StatusCode, message: &str) -> Response {
     answer(status, "no-store", json!({ "error": message }).to_string())
 }
-fn gzip(b: &[u8]) -> Bytes {
+fn gzip(b: &[u8]) -> Vec<u8> {
     let mut e = GzEncoder::new(Vec::with_capacity(b.len() / 4), Compression::new(6));
     let _ = e.write_all(b);
-    e.finish().unwrap_or_default().into()
+    e.finish().unwrap_or_default()
 }
 fn takes_gzip(h: &HeaderMap) -> bool {
     h.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("gzip"))
 }
-fn packed(h: &HeaderMap, cache: &'static str, plain: Bytes, gz: Option<Bytes>) -> Response {
-    let zip = takes_gzip(h);
-    let mut r = if zip { answer(StatusCode::OK, cache, gz.unwrap_or_else(|| gzip(&plain))) } else { answer(StatusCode::OK, cache, plain) };
+fn packed(cache: &'static str, body: Bytes, zip: bool) -> Response {
+    let mut r = answer(StatusCode::OK, cache, body);
     if zip {
         r.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
     }
     r.headers_mut().insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
     r
+}
+/// An answer that counts as held until the last of it is sent.
+struct Held(Vec<u8>, #[allow(dead_code)] OwnedSemaphorePermit);
+impl AsRef<[u8]> for Held {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> rusqlite::Result<T> + Send + 'static) -> Result<T, Response> {
@@ -88,9 +102,33 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> rusqlite::Result<T> + S
     }
 }
 impl Web {
-    async fn read<T: Send + 'static>(self: &Arc<Self>, f: impl FnOnce(&Db) -> rusqlite::Result<T> + Send + 'static) -> Result<T, Response> {
-        let w = self.clone();
-        blocking(move || f(&w.db.lock().unwrap_or_else(|e| e.into_inner()))).await
+    pub fn new(app: Arc<App>, db: Db, visitors: Arc<Visitors>) -> Web {
+        Web { app, db: Mutex::new(db), visitors, builders: Arc::new(Semaphore::new(BUILDERS)), sending: Arc::new(Semaphore::new(SENDING_KB as usize)), packed: Mutex::default() }
+    }
+
+    /// Answers with what `f` reads: how long it may be cached and the JSON, or None if there is no
+    /// such thing. A few at a time and within a fixed amount of memory; the rest are told to wait.
+    async fn read(self: &Arc<Self>, h: &HeaderMap, f: impl FnOnce(&Db) -> rusqlite::Result<Option<(&'static str, Value)>> + Send + 'static) -> Response {
+        let busy = || error(StatusCode::SERVICE_UNAVAILABLE, "Busy, try again");
+        let Ok(Ok(turn)) = tokio::time::timeout(Duration::from_secs(5), self.builders.clone().acquire_owned()).await else { return busy() };
+        let (w, zip) = (self.clone(), takes_gzip(h));
+        let made = blocking(move || {
+            let _turn = turn; // kept until the work is done, even if the visitor has left
+            let found = f(&w.db.lock().unwrap_or_else(|e| e.into_inner()))?;
+            Ok(found.map(|(cache, v)| {
+                let plain = v.to_string();
+                drop(v);
+                (cache, if zip { gzip(plain.as_bytes()) } else { plain.into_bytes() })
+            }))
+        });
+        match made.await {
+            Ok(Some((cache, body))) => match self.sending.clone().try_acquire_many_owned((body.len() as u32 / 1024 + 1).min(SENDING_KB)) {
+                Ok(room) => packed(cache, Bytes::from_owner(Held(body, room)), zip),
+                Err(_) => busy(),
+            },
+            Ok(None) => error(StatusCode::NOT_FOUND, "Not found"),
+            Err(r) => r,
+        }
     }
 }
 
@@ -105,12 +143,15 @@ async fn snapshot(State(w): State<Arc<Web>>, h: HeaderMap) -> Response {
         let plain = c.snapshot()?;
         drop(c);
         if plain.as_ptr() != p.0.as_ptr() {
-            *p = (plain.clone(), gzip(&plain));
+            *p = (plain.clone(), gzip(&plain).into());
         }
         Ok(Some(p.clone()))
     });
     match made.await {
-        Ok(Some((plain, gz))) => packed(&h, LIVE, plain, Some(gz)),
+        Ok(Some((plain, gz))) => {
+            let zip = takes_gzip(&h);
+            packed(LIVE, if zip { gz } else { plain }, zip)
+        }
         Ok(None) => error(StatusCode::SERVICE_UNAVAILABLE, "Starting"),
         Err(r) => r,
     }
@@ -121,44 +162,43 @@ struct Since {
     since: Option<String>,
 }
 
-/// Counts an open stream for as long as it lives.
-struct Slot(Arc<Web>);
-impl Drop for Slot {
-    fn drop(&mut self) {
-        self.0.streams.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-async fn stream(State(w): State<Arc<Web>>, Query(q): Query<Since>, h: HeaderMap) -> Response {
-    if w.streams.fetch_add(1, Ordering::Relaxed) >= w.max_streams {
-        w.streams.fetch_sub(1, Ordering::Relaxed);
-        return error(StatusCode::SERVICE_UNAVAILABLE, "Too many streams");
-    }
-    let slot = Slot(w.clone());
-    w.streams_peak.fetch_max(w.streams.load(Ordering::Relaxed), Ordering::Relaxed);
+async fn stream(State(w): State<Arc<Web>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, q: Asked<Since>, h: HeaderMap) -> Response {
+    let Ok(Query(q)) = q else { return bad_query() };
+    let Some(slot) = w.visitors.enter(visitor(peer.ip(), &h)) else { return error(StatusCode::SERVICE_UNAVAILABLE, "Too many streams") };
     // a reconnecting browser sends where it was; it is newer than the address it first opened
     let at = h.get("last-event-id").and_then(|v| v.to_str().ok()).map(String::from).or(q.since).unwrap_or_default();
-    let (resume, position) = {
-        let c: std::sync::MutexGuard<Core> = w.app.core();
-        (c.resume(&at), c.position())
+    let (resume, position, news) = {
+        let c = w.app.core();
+        (c.resume(&at), c.position(), c.live.subscribe())
     };
     let hello = Bytes::from_static(b"retry: 2000\n\n");
     let body = match resume {
-        Resume::Reset => {
+        None => {
             let reset = Bytes::from(format!("event: reset\ndata: {}\n\n", json!({ "position": position })));
             Body::from([hello, reset].concat())
         }
-        Resume::From(old, rx) => {
-            let mut queue: VecDeque<Bytes> = old.iter().map(|e| e.bytes.clone()).collect();
-            queue.push_front(hello);
-            Body::from_stream(futures_util::stream::unfold((queue, rx, slot), |(mut q, mut rx, slot)| async move {
-                let b = match q.pop_front() {
-                    Some(b) => b,
-                    None => next(&mut rx).await?,
-                };
-                Some((Ok::<_, Infallible>(b), (q, rx, slot)))
-            }))
-        }
+        Some(at) => Body::from_stream(futures_util::stream::unfold((Some(hello), at, news, w, slot), |(hello, mut at, mut news, w, slot)| async move {
+            if let Some(b) = hello {
+                return Some((Ok::<_, Infallible>(b), (None, at, news, w, slot)));
+            }
+            let b = loop {
+                news.borrow_and_update();
+                let next = w.app.core().after(at);
+                match next {
+                    Next::Event(e) => {
+                        at = e.seq;
+                        break e.bytes.clone();
+                    }
+                    Next::Gone => return None, // too slow to keep up: it resumes or resets by itself
+                    Next::Wait => match tokio::time::timeout(HEARTBEAT, news.changed()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => return None,
+                        Err(_) => break Bytes::from_static(b": \n\n"),
+                    },
+                }
+            };
+            Some((Ok(b), (None, at, news, w, slot)))
+        })),
     };
     let mut r = answer(StatusCode::OK, "no-cache, no-transform", body);
     r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
@@ -166,13 +206,9 @@ async fn stream(State(w): State<Arc<Web>>, Query(q): Query<Since>, h: HeaderMap)
     r
 }
 
-/// The next event or a heartbeat. A client too slow to keep up is cut off and resumes by itself.
-async fn next(rx: &mut Receiver<Arc<Event>>) -> Option<Bytes> {
-    match tokio::time::timeout(HEARTBEAT, rx.recv()).await {
-        Ok(Ok(e)) => Some(e.bytes.clone()),
-        Ok(Err(RecvError::Closed | RecvError::Lagged(_))) => None,
-        Err(_) => Some(Bytes::from_static(b": \n\n")),
-    }
+type Asked<T> = Result<Query<T>, QueryRejection>;
+fn bad_query() -> Response {
+    error(StatusCode::BAD_REQUEST, "Unreadable query")
 }
 
 #[derive(Deserialize)]
@@ -193,7 +229,8 @@ fn is_address(a: &str) -> bool {
 
 /// `from`: the first block the database has. `next`: pass it as `before` for the next page; null
 /// when the kept window ends there and older rows are the public API's.
-async fn blocks(State(w): State<Arc<Web>>, Query(p): Query<Page>, h: HeaderMap) -> Response {
+async fn blocks(State(w): State<Arc<Web>>, p: Asked<Page>, h: HeaderMap) -> Response {
+    let Ok(Query(p)) = p else { return bad_query() };
     let before = match p.before.as_deref().map(str::parse::<u64>) {
         None => i64::MAX as u64,
         Some(Ok(n)) if n <= i64::MAX as u64 => n,
@@ -203,30 +240,27 @@ async fn blocks(State(w): State<Arc<Web>>, Query(p): Query<Page>, h: HeaderMap) 
         return error(StatusCode::BAD_REQUEST, "proposer must be an address");
     }
     let (limit, proposer) = (p.limit(), p.proposer.as_deref().map(crate::abi::checksum));
-    match w.read(move |db| Ok((db.blocks(before, limit, proposer.as_deref())?, db.range()?))).await {
-        Ok((list, range)) => {
-            let next = list.last().filter(|_| list.len() == limit as usize).map(|b| b.number);
-            packed(&h, LIVE, json!({ "from": range.map(|r| r.0), "next": next, "data": list }).to_string().into(), None)
-        }
-        Err(r) => r,
-    }
+    w.read(&h, move |db| {
+        let list = db.blocks(before, limit, proposer.as_deref())?;
+        let next = list.last().filter(|_| list.len() == limit as usize).map(|b| b.number);
+        Ok(Some((LIVE, json!({ "from": db.range()?.map(|r| r.0), "next": next, "data": list }))))
+    })
+    .await
 }
 
 async fn block(State(w): State<Arc<Web>>, Path(id): Path<String>, h: HeaderMap) -> Response {
     let id = id.trim_start_matches("0x").to_ascii_lowercase();
-    match w.read(move |db| Ok(db.block(&id)?.map(|f| (db.missed_at(f.block.number), db.round_of(f.block.number), f)))).await {
-        Ok(Some((missed, round, f))) => {
-            let missed: Vec<String> = missed.unwrap_or_default().into_iter().map(|m| m.address).collect();
-            let round = round.ok().flatten().map(|r| r.0);
-            let body = json!({ "block": f.block, "transactions": f.txs, "missed": missed, "round": round });
-            packed(&h, if f.block.exact { FIXED } else { LIVE }, body.to_string().into(), None)
-        }
-        Ok(None) => error(StatusCode::NOT_FOUND, "Block not found"),
-        Err(r) => r,
-    }
+    w.read(&h, move |db| {
+        let Some(f) = db.block(&id)? else { return Ok(None) };
+        let missed: Vec<String> = db.missed_at(f.block.number)?.into_iter().map(|m| m.address).collect();
+        let round = db.round_of(f.block.number)?.map(|r| r.0);
+        Ok(Some((if f.block.exact { FIXED } else { LIVE }, json!({ "block": f.block, "transactions": f.txs, "missed": missed, "round": round }))))
+    })
+    .await
 }
 
-async fn transactions(State(w): State<Arc<Web>>, Query(p): Query<Page>, h: HeaderMap) -> Response {
+async fn transactions(State(w): State<Arc<Web>>, p: Asked<Page>, h: HeaderMap) -> Response {
+    let Ok(Query(p)) = p else { return bad_query() };
     let before = match p.before.as_deref() {
         None => Some((i64::MAX as u64, 0)),
         Some(s) => s.split_once('-').and_then(|(b, i)| Some((b.parse().ok().filter(|b| *b <= i64::MAX as u64)?, i.parse().ok()?))),
@@ -236,23 +270,18 @@ async fn transactions(State(w): State<Arc<Web>>, Query(p): Query<Page>, h: Heade
         return error(StatusCode::BAD_REQUEST, "address must be an address");
     }
     let (limit, address) = (p.limit(), p.address.as_deref().map(str::to_ascii_lowercase));
-    match w.read(move |db| Ok((db.txs(before, limit, address.as_deref())?, db.range()?))).await {
-        Ok((list, range)) => {
-            let next = list.last().filter(|_| list.len() == limit as usize).map(|t| format!("{}-{}", t.0, t.1));
-            let data: Vec<Value> = list.into_iter().map(|t| t.2).collect();
-            packed(&h, LIVE, json!({ "from": range.map(|r| r.0), "next": next, "data": data }).to_string().into(), None)
-        }
-        Err(r) => r,
-    }
+    w.read(&h, move |db| {
+        let (list, early) = db.txs(before, limit, PAGE_BYTES, address.as_deref())?;
+        let next = list.last().filter(|_| early || list.len() == limit as usize).map(|t| format!("{}-{}", t.0, t.1));
+        let data: Vec<Value> = list.into_iter().map(|t| t.2).collect();
+        Ok(Some((LIVE, json!({ "from": db.range()?.map(|r| r.0), "next": next, "data": data }))))
+    })
+    .await
 }
 
 async fn transaction(State(w): State<Arc<Web>>, Path(hash): Path<String>, h: HeaderMap) -> Response {
     let hash = hash.trim_start_matches("0x").to_ascii_lowercase();
-    match w.read(move |db| db.tx(&hash)).await {
-        Ok(Some(t)) => packed(&h, FIXED, json!({ "data": t }).to_string().into(), None),
-        Ok(None) => error(StatusCode::NOT_FOUND, "Transaction not found"),
-        Err(r) => r,
-    }
+    w.read(&h, move |db| Ok(db.tx(&hash)?.map(|t| (FIXED, json!({ "data": t }))))).await
 }
 
 #[derive(Deserialize)]
@@ -260,25 +289,24 @@ struct Days {
     days: Option<u64>,
 }
 /// Missed turns per validator over the last `days`.
-async fn missed(State(w): State<Arc<Web>>, Query(q): Query<Days>, h: HeaderMap) -> Response {
+async fn missed(State(w): State<Arc<Web>>, q: Asked<Days>, h: HeaderMap) -> Response {
+    let Ok(Query(q)) = q else { return bad_query() };
     let since = now_ms().saturating_sub(q.days.unwrap_or(30).clamp(1, 3650) * 86_400_000);
     let complete = w.app.core().covers(since);
-    match w.read(move |db| db.missed_since(since)).await {
-        Ok(list) => {
-            let mut by = std::collections::BTreeMap::<String, (u64, u64)>::new();
-            for m in list {
-                let e = by.entry(m.address).or_default();
-                *e = (e.0 + 1, m.ms);
-            }
-            let data: Value = by.into_iter().map(|(a, (n, last))| (a, json!({ "missed": n, "last": last }))).collect::<serde_json::Map<_, _>>().into();
-            packed(&h, "public, max-age=30", json!({ "since": since, "complete": complete, "data": data }).to_string().into(), None)
+    w.read(&h, move |db| {
+        let mut by = std::collections::BTreeMap::<String, (u64, u64)>::new();
+        for m in db.missed_since(since)? {
+            let e = by.entry(m.address).or_default();
+            *e = (e.0 + 1, m.ms);
         }
-        Err(r) => r,
-    }
+        let data: Value = by.into_iter().map(|(a, (n, last))| (a, json!({ "missed": n, "last": last }))).collect::<serde_json::Map<_, _>>().into();
+        Ok(Some(("public, max-age=30", json!({ "since": since, "complete": complete, "data": data }))))
+    })
+    .await
 }
 
 async fn health(State(w): State<Arc<Web>>) -> Response {
-    let bytes = w.read(|db| db.bytes()).await.ok();
+    let (open, peak) = w.visitors.count();
     let c = w.app.core();
     let age = c.tip.as_ref().map(|b| now_ms().saturating_sub(b.timestamp) / 1000);
     let ok = c.round.is_some() && age.is_some_and(|a| a < 90);
@@ -295,10 +323,10 @@ async fn health(State(w): State<Arc<Web>>) -> Response {
         "polled": c.polled,
         "from": c.lo,
         "since": c.since(),
-        "db_bytes": bytes,
-        "streams": w.streams.load(Ordering::Relaxed),
-        "streams_peak": w.streams_peak.load(Ordering::Relaxed),
-        "streams_max": w.max_streams,
+        "db_bytes": c.db.bytes().ok(),
+        "streams": open,
+        "streams_peak": peak,
+        "streams_max": w.visitors.max,
     });
     answer(if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }, "no-store", body.to_string())
 }

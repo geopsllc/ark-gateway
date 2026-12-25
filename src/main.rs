@@ -8,9 +8,10 @@ mod http;
 mod ingest;
 mod model;
 mod source;
+mod visitors;
 
 use ingest::{log, App};
-use std::sync::{atomic::AtomicUsize, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[tokio::main]
@@ -61,6 +62,7 @@ async fn run(path: &str) -> Result<(), String> {
         rest,
         poll_ms: cfg.poll_ms,
         keep_ms: cfg.keep_days * 86_400_000,
+        max_db: cfg.max_db_mb << 20,
         names: Default::default(),
     });
     let (tx, rx) = tokio::sync::mpsc::channel(64);
@@ -73,10 +75,10 @@ async fn run(path: &str) -> Result<(), String> {
     let fill = tokio::spawn(ingest::backfill(app.clone()));
     let names = tokio::spawn(ingest::directory(app.clone(), genesis.1));
 
-    let web = Arc::new(http::Web { app, db: Mutex::new(open()?), streams: AtomicUsize::new(0), streams_peak: AtomicUsize::new(0), max_streams: cfg.max_streams, packed: Default::default() });
-    let l = tokio::net::TcpListener::bind(cfg.listen).await.map_err(|e| format!("{}: {e}", cfg.listen))?;
+    let web = Arc::new(http::Web::new(app, open()?, visitors::Visitors::new(cfg.max_streams, cfg.visitor_streams)));
+    let l = listener(cfg.listen).map_err(|e| format!("{}: {e}", cfg.listen))?;
     log(format!("listening on {}", cfg.listen));
-    let server = tokio::spawn(async move { axum::serve(l, http::router(web)).await });
+    let server = tokio::spawn(async move { axum::serve(l, http::router(web).into_make_service_with_connect_info::<std::net::SocketAddr>()).await });
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
     let _keep = tx; // without webhooks the channel must stay open
     tokio::select! {
@@ -88,4 +90,14 @@ async fn run(path: &str) -> Result<(), String> {
         _ = term.recv() => Ok(()),
         _ = tokio::signal::ctrl_c() => Ok(()),
     }
+}
+
+/// With small send buffers: the kernel's count towards our memory limit too, and would grow to
+/// megabytes for every reader that takes its time.
+fn listener(at: std::net::SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    let s = if at.is_ipv4() { tokio::net::TcpSocket::new_v4() } else { tokio::net::TcpSocket::new_v6() }?;
+    s.set_reuseaddr(true)?;
+    s.set_send_buffer_size(128 << 10)?;
+    s.bind(at)?;
+    s.listen(1024)
 }

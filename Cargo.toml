@@ -1,6 +1,6 @@
 [package]
 name = "ark-gateway"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "Snapshot and live stream of the ARK Mainsail chain for explorers and wallets"
@@ -11,7 +11,7 @@ bytes = "1"
 flate2 = "1"
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha3 = "0.10"

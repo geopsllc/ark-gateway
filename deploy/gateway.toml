@@ -5,6 +5,8 @@ data = "/var/lib/ark-gateway"
 poll_ms = 100
 keep_days = 30
 max_streams = 100
+visitor_streams = 10
+max_db_mb = 4096
 
 [webhook]
 listen = "127.0.0.1:8471"

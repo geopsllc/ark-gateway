@@ -12,6 +12,10 @@ poll_ms = 250
 keep_days = 30
 # Open streams at once; more are told to poll the snapshot (each holds a proxy connection)
 max_streams = 100
+# Of those, for one visitor
+visitor_streams = 10
+# Database size at which the oldest blocks go early (MB)
+max_db_mb = 4096
 
 # Remove this section to run on polling alone
 [webhook]

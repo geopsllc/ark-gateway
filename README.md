@@ -29,6 +29,7 @@ Lists give `next` (pass it as `before`) and `from`, the oldest block kept.
 | `votes` | Validators whose votes, voters or rank changed |
 | `reset` | Your position is unknown: read the snapshot again, then reconnect |
 
+A page can hold fewer rows than `limit` when they are large; go on until `next` is null. 503 means busy or too many streams (100 in all, 10 per visitor).
 Clients should go to the public API when the newest block is over 24 s old or a stream is refused.
 
 ## Install
@@ -39,7 +40,9 @@ On x86_64 Ubuntu 22.04 or newer, next to a Mainsail node:
 curl -fsSL https://raw.githubusercontent.com/geopsllc/ark-gateway/mainsail/install.sh | sudo bash
 ```
 
-It installs the newest release as a service and starts it. Run it again to update; config and data are kept, and an update that does not get healthy is undone.
+To check where a download was built: `gh attestation verify ark-gateway-linux-x86_64.tar.gz --repo geopsllc/ark-gateway`.
+
+The installer installs the newest release as a service and starts it. Run it again to update; config and data are kept, and an update that does not get healthy is undone.
 
 The node needs these settings and a restart:
 

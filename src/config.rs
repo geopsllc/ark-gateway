@@ -14,6 +14,10 @@ pub struct Config {
     pub keep_days: u64,
     #[serde(default = "max_streams")]
     pub max_streams: usize,
+    #[serde(default = "visitor_streams")]
+    pub visitor_streams: usize,
+    #[serde(default = "max_db_mb")]
+    pub max_db_mb: u64,
     pub webhook: Option<Webhook>,
 }
 
@@ -36,6 +40,14 @@ fn max_streams() -> usize {
     100
 }
 
+fn visitor_streams() -> usize {
+    10
+}
+
+fn max_db_mb() -> u64 {
+    4096
+}
+
 impl Config {
     pub fn load(path: &str) -> Result<Config, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
@@ -50,6 +62,9 @@ impl Config {
         }
         if c.keep_days < 2 {
             return Err("keep_days must be at least 2".into());
+        }
+        if c.max_db_mb < 100 {
+            return Err("max_db_mb must be at least 100".into());
         }
         Ok(c)
     }

@@ -91,7 +91,7 @@ async fn receive(State(st): State<Arc<Hooks>>, headers: HeaderMap, body: Bytes) 
     let data = v["data"].take();
     if event == "transaction.applied" {
         let mut r = st.receipts.lock().unwrap();
-        if r.len() > 5000 {
+        if r.len() > 1000 {
             r.clear(); // blocks that never came
         }
         r.insert(bare(&data["hash"]), data["receipt"].clone());

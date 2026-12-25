@@ -8,13 +8,16 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::broadcast;
+use tokio::sync::watch;
 
 pub const BLOCK_MS: u64 = 8000;
 /// events kept for clients that reconnect (over an hour of blocks)
 const RING: usize = 1500;
+/// and their size together: full blocks are megabytes each
+const RING_BYTES: usize = 32 << 20;
 const RECENT_BLOCKS: u32 = 100;
 const RECENT_TXS: u32 = 50;
+const RECENT_TXS_BYTES: usize = 1 << 20;
 const DAY_MS: u64 = 86_400_000;
 
 pub fn now_ms() -> u64 {
@@ -56,15 +59,18 @@ pub struct Core {
     run: String,
     seq: u64,
     ring: VecDeque<Arc<Event>>,
-    pub live: broadcast::Sender<Arc<Event>>,
+    ring_bytes: usize,
+    /// the newest event's number
+    pub live: watch::Sender<u64>,
     snapshot: Option<Bytes>,
 }
 
-pub enum Resume {
-    /// events the client missed, and the live feed after them
-    From(Vec<Arc<Event>>, broadcast::Receiver<Arc<Event>>),
-    /// the client's position is unknown: it must read the snapshot again
-    Reset,
+pub enum Next {
+    Event(Arc<Event>),
+    /// nothing newer yet
+    Wait,
+    /// the reader fell behind what is kept
+    Gone,
 }
 
 fn rotate(list: &[String], by: usize) -> Vec<String> {
@@ -95,7 +101,8 @@ impl Core {
             run: format!("{:x}", now_ms()),
             seq: 0,
             ring: VecDeque::new(),
-            live: broadcast::channel(256).0,
+            ring_bytes: 0,
+            live: watch::channel(0).0,
             snapshot: None,
         })
     }
@@ -117,21 +124,28 @@ impl Core {
         self.snapshot = None;
         let bytes = Bytes::from(format!("id: {}\nevent: {kind}\ndata: {data}\n\n", self.position()));
         let e = Arc::new(Event { seq: self.seq, bytes });
-        self.ring.push_back(e.clone());
-        if self.ring.len() > RING {
-            self.ring.pop_front();
+        self.ring_bytes += e.bytes.len();
+        self.ring.push_back(e);
+        while self.ring.len() > RING || (self.ring_bytes > RING_BYTES && self.ring.len() > 1) {
+            self.ring_bytes -= self.ring.pop_front().map_or(0, |e| e.bytes.len());
         }
-        let _ = self.live.send(e);
+        self.live.send_replace(self.seq);
     }
 
-    /// Everything after `position`. Subscribed under the same lock, so nothing falls in between.
-    pub fn resume(&self, position: &str) -> Resume {
-        let seq = position.strip_prefix(&self.run).and_then(|s| s.strip_prefix('-')).and_then(|s| s.parse::<u64>().ok());
-        let oldest = self.ring.front().map_or(self.seq + 1, |e| e.seq);
-        match seq {
-            Some(s) if s <= self.seq && s + 1 >= oldest => Resume::From(self.ring.iter().filter(|e| e.seq > s).cloned().collect(), self.live.subscribe()),
-            _ => Resume::Reset,
+    /// The event number a client's `position` stands for; None when it must read the snapshot again.
+    pub fn resume(&self, position: &str) -> Option<u64> {
+        let seq = position.strip_prefix(&self.run)?.strip_prefix('-')?.parse::<u64>().ok()?;
+        (seq <= self.seq && !matches!(self.after(seq), Next::Gone)).then_some(seq)
+    }
+
+    /// The event after number `seq`. Readers come back one event at a time, so a slow one holds
+    /// no more than that.
+    pub fn after(&self, seq: u64) -> Next {
+        if seq >= self.seq {
+            return Next::Wait;
         }
+        let at = self.ring.front().and_then(|f| (seq + 1).checked_sub(f.seq));
+        at.and_then(|i| self.ring.get(i as usize)).map_or(Next::Gone, |e| Next::Event(e.clone()))
     }
 
     // ---------- blocks ----------
@@ -367,7 +381,7 @@ impl Core {
         let mut rows: Vec<&Validator> = self.validators.values().collect();
         rows.sort_by_key(|v| (v.rank == 0, v.rank, v.address.clone()));
         let missed: Vec<Value> = self.db.missed_since(since)?.into_iter().map(|m| json!([m.height, m.k, m.ms, m.address])).collect();
-        let txs: Vec<Value> = self.db.txs((i64::MAX as u64, 0), RECENT_TXS, None)?.into_iter().map(|t| t.2).collect();
+        let txs: Vec<Value> = self.db.txs((i64::MAX as u64, 0), RECENT_TXS, RECENT_TXS_BYTES, None)?.0.into_iter().map(|t| t.2).collect();
         let v = json!({
             "version": 1,
             "position": self.position(),
@@ -471,9 +485,12 @@ mod tests {
         let start = c.position();
         c.apply(full(10, "a", 0), "x").unwrap();
         c.apply(full(11, "b", 0), "x").unwrap();
-        let count = |c: &Core, p: &str| match c.resume(p) {
-            Resume::From(e, _) => Some(e.len()),
-            Resume::Reset => None,
+        let count = |c: &Core, p: &str| {
+            let (mut at, mut n) = (c.resume(p)?, 0);
+            while let Next::Event(e) = c.after(at) {
+                (at, n) = (e.seq, n + 1);
+            }
+            Some(n)
         };
         assert_eq!(count(&c, &start), Some(2));
         assert_eq!(count(&c, &c.position()), Some(0));
@@ -484,6 +501,19 @@ mod tests {
             c.emit("x", Value::Null);
         }
         assert_eq!(count(&c, &start), None);
+    }
+
+    #[test]
+    fn big_events_leave_early() {
+        let mut c = core();
+        let start = c.position();
+        for _ in 0..40 {
+            c.emit("x", json!("f".repeat(4 << 20)));
+        }
+        assert!(c.ring_bytes <= RING_BYTES && c.ring.len() == 7);
+        assert_eq!(c.resume(&start), None);
+        assert!(matches!(c.after(1), Next::Gone));
+        assert!(matches!(c.after(c.seq - 1), Next::Event(_)) && matches!(c.after(c.seq), Next::Wait));
     }
 
     #[test]

@@ -105,7 +105,7 @@ fn describe(cfg: &Config, service: Value, h: Option<Value>, node: Result<u64, St
     if up && h["version"] != VERSION {
         problems.push(format!("{} is running, {VERSION} is installed: restart it", h["version"].as_str().unwrap_or("an older version")));
     }
-    if up && h["streams"].as_u64() >= h["streams_max"].as_u64() && h["streams"].is_u64() {
+    if h["streams"].as_u64().zip(h["streams_max"].as_u64()).is_some_and(|(n, max)| n >= max) {
         problems.push("all streams are taken".into());
     }
     let recent: Vec<Value> = recent.iter().flat_map(|r| r["data"].as_array().into_iter().flatten()).map(|b| json!({ "number": b["number"], "at": b["timestamp"], "proposer": b["proposer"], "username": b["username"], "transactions": b["transactionsCount"] })).collect();

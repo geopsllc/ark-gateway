@@ -1,10 +1,11 @@
 //! Keeps the core current: webhooks push blocks, polling and catch-up cover what they miss, and
 //! background tasks confirm RPC blocks, fill the history and refresh the directory.
 use crate::core::{now_ms, Core, Round, BLOCK_MS};
-use crate::model::FullBlock;
+use crate::model::{Block, FullBlock};
 use crate::source::{Res, Rest, Rpc};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+use futures_util::{StreamExt, TryStreamExt};
 use tokio::sync::{mpsc, Notify};
 use tokio::time::{sleep, timeout};
 
@@ -14,6 +15,7 @@ pub struct App {
     pub rest: Rest,
     pub poll_ms: u64,
     pub keep_ms: u64,
+    pub max_db: u64,
     /// the directory needs another read (new validator or name)
     pub names: Notify,
 }
@@ -211,7 +213,7 @@ async fn fill(app: &App, to: u64) -> Res<()> {
             list = rest_range(app, from, (from + 99).min(to)).await.unwrap_or_default();
         }
         if list.is_empty() {
-            list = app.rpc.blocks(from, (from + 39).min(to)).await?;
+            list = app.rpc.blocks(from, (from + 9).min(to)).await?;
         }
         if list.is_empty() {
             return Err(format!("block {from} is not available"));
@@ -227,11 +229,20 @@ async fn catch_up(app: &App) -> Res<()> {
     fill(app, tip).await
 }
 
-/// A contiguous stretch from REST with transactions; what it does not have yet is left off.
+/// About how much JSON a block's transactions and logs come to.
+fn weight(b: &Block) -> u64 {
+    b.payload_size * 2 + b.gas_used / 4
+}
+/// How much of that is read at once.
+const LOAD: u64 = 8 << 20;
+
+/// A contiguous stretch from REST with transactions; what it does not have yet, or is too much at
+/// once, is left off.
 async fn rest_range(app: &App, from: u64, to: u64) -> Res<Vec<FullBlock>> {
-    let mut out: Vec<FullBlock> = vec![];
+    let (mut out, mut load): (Vec<FullBlock>, u64) = (vec![], 0);
     for (i, b) in app.rest.blocks(from, to).await?.into_iter().enumerate() {
-        if b.number != from + i as u64 {
+        load += weight(&b);
+        if b.number != from + i as u64 || (load > LOAD && !out.is_empty()) {
             break;
         }
         out.push(if b.transactions_count > 0 { app.rest.with_txs(b).await? } else { FullBlock { block: b, txs: vec![] } });
@@ -275,19 +286,15 @@ pub async fn backfill(app: Arc<App>) {
             Ok(true) => {}
             Ok(false) => {
                 if !said {
-                    log(format!("history complete from block {}", app.core().lo));
+                    log(format!("history from block {}", app.core().lo));
                     said = true;
                 }
                 // two hours extra, so the window stays full until the next pass
                 let old = now_ms().saturating_sub(app.keep_ms + 7_200_000);
-                {
-                    let c = &mut *app.core();
-                    if let Err(e) = c.db.prune(old) {
-                        log(db(e));
-                    }
-                    c.lo = c.db.range().ok().flatten().map_or(c.lo, |r| r.0);
+                if let Err(e) = tidy(&app, old).await {
+                    log(db(e));
                 }
-                sleep(Duration::from_secs(3600)).await;
+                sleep(Duration::from_secs(600)).await;
             }
             Err(e) => {
                 log(format!("history: {e}"));
@@ -297,11 +304,40 @@ pub async fn backfill(app: Arc<App>) {
     }
 }
 
+/// Drops blocks older than `old`, and when the database is over its size the oldest ones too, a
+/// few at a time so live blocks are not held up.
+async fn tidy(app: &App, old: u64) -> rusqlite::Result<()> {
+    let relo = |c: &mut Core| {
+        c.lo = c.db.range()?.map_or(c.lo, |r| r.0);
+        Ok::<_, rusqlite::Error>(())
+    };
+    let mut over = {
+        let c = &mut *app.core();
+        c.db.prune(old)?;
+        relo(c)?;
+        c.db.used()? > app.max_db
+    };
+    while over {
+        {
+            let c = &mut *app.core();
+            let to = c.lo + (c.height() - c.lo).div_ceil(100);
+            c.db.cut(to)?;
+            relo(c)?;
+            over = c.db.used()? > app.max_db / 10 * 9 && c.lo < c.height();
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
 async fn step(app: &App) -> Res<bool> {
     let (lo, first) = {
         let c = app.core();
         if c.covers(now_ms().saturating_sub(app.keep_ms)) {
             return Ok(false);
+        }
+        if c.db.used().map_err(db)? > app.max_db / 10 * 8 {
+            return Ok(false); // full: tidy() drops from this end
         }
         (c.lo, c.genesis + 1)
     };
@@ -320,10 +356,22 @@ async fn step(app: &App) -> Res<bool> {
         app.core().db.put_rounds(&list).map_err(db)?;
         page += 1;
     }
-    for list in futures_util::future::join_all(pages.iter().map(|(a, z)| rest_range(app, *a, *z))).await {
-        if !app.core().prepend(&list?).map_err(db)? {
-            return Err("a page came back incomplete".into());
+    // from the newest down, as much as is wise to hold at once
+    let (mut list, mut load) = (vec![], 0);
+    for page in futures_util::future::join_all(pages.iter().map(|(a, z)| app.rest.blocks(*a, *z))).await {
+        for b in page?.into_iter().rev() {
+            load += weight(&b);
+            if b.number + 1 + list.len() as u64 != lo || (load > LOAD && !list.is_empty()) {
+                load = u64::MAX / 2; // nothing after it either
+                break;
+            }
+            list.push(b);
         }
+    }
+    let full = list.into_iter().rev().map(|b| async move { if b.transactions_count > 0 { app.rest.with_txs(b).await } else { Ok(FullBlock { block: b, txs: vec![] }) } });
+    let full: Vec<FullBlock> = futures_util::stream::iter(full).buffered(4).try_collect().await?;
+    if !app.core().prepend(&full).map_err(db)? {
+        return Err("a page came back incomplete".into());
     }
     Ok(true)
 }

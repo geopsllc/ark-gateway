@@ -2,6 +2,7 @@
 use sha3::{Digest, Keccak256};
 
 pub const CONSENSUS: &str = "0x535B3D7A252fa034Ed71F0C53ec0C6F784cB64E1";
+pub const MULTIPAYMENT: &str = "0x00EFd0D4639191C49908A7BddbB9A11A994A8527";
 pub const GET_ROUND_VALIDATORS: &str = "0xa250eaf1";
 
 /// getValidators(offset, count)

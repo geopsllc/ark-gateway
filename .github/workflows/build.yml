@@ -1,6 +1,7 @@
 # Tests and builds every push for x86_64 Linux, and installs the build on a real machine.
 # A tag like v0.1.0 (matching Cargo.toml) also publishes it as a release, which install.sh
 # and `ark-gateway update` download.
+# Actions are pinned to a commit, so a moved tag cannot change what goes into a release.
 name: Build
 
 on:
@@ -22,13 +23,13 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Tag matches Cargo.toml
         if: github.ref_type == 'tag'
         run: |
           want=v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           [ "$GITHUB_REF_NAME" = "$want" ] || { echo "the tag is $GITHUB_REF_NAME, Cargo.toml says $want"; exit 1; }
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: bash -n install.sh && bash -n tools/build-linux.sh
       - run: cargo test --release --locked
       - run: cargo build --release --locked
@@ -39,11 +40,11 @@ jobs:
           cd dist
           tar -czf ark-gateway-linux-x86_64.tar.gz ark-gateway
           sha256sum ark-gateway-linux-x86_64.tar.gz > ark-gateway-linux-x86_64.tar.gz.sha256
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         if: github.ref_type == 'tag'
         with:
           subject-path: dist/ark-gateway-linux-x86_64.tar.gz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ark-gateway-linux-x86_64
           path: dist/ark-gateway-linux-x86_64.tar.gz*
@@ -53,8 +54,8 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: ark-gateway-linux-x86_64
       - name: Install, control and update in place
@@ -78,7 +79,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: ark-gateway-linux-x86_64
       - env:

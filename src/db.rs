@@ -33,12 +33,13 @@ fn body<T: serde::de::DeserializeOwned>(r: &Row) -> R<T> {
 }
 
 /// Everyone a transaction involves: sender, recipient and multipayment recipients, lower case.
+/// Only the payment contract's own events count: any contract can send one that looks the same.
 fn parties(t: &Value) -> Vec<String> {
     let mut out: Vec<String> = [&t["from"], &t["to"]].iter().filter_map(|a| a.as_str()).map(str::to_ascii_lowercase).collect();
     for l in t["receipt"]["logs"].as_array().into_iter().flatten() {
         // Payment(address indexed recipient, uint256 amount, bool success)
         let topics = &l["topics"];
-        if topics[0].as_str().is_some_and(|s| s.starts_with("0xf62eb008")) {
+        if l["address"].as_str().is_some_and(|a| a.eq_ignore_ascii_case(crate::abi::MULTIPAYMENT)) && topics[0].as_str().is_some_and(|s| s.starts_with("0xf62eb008")) {
             if let Some(a) = topics[1].as_str().and_then(|s| s.get(26..)) {
                 out.push(format!("0x{}", a.to_ascii_lowercase()));
             }
@@ -117,10 +118,15 @@ impl Db {
     pub fn round_of(&self, height: u64) -> R<Option<(u64, RoundRec)>> {
         round_of(&self.0, height)
     }
-    /// (lowest, highest) block stored
+    /// Size of the file.
     pub fn bytes(&self) -> R<u64> {
         self.0.query_row("SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()", [], |r| r.get(0))
     }
+    /// Of that, what is in use; the rest is filled again first.
+    pub fn used(&self) -> R<u64> {
+        self.0.query_row("SELECT (page_count - freelist_count) * page_size FROM pragma_page_count(), pragma_freelist_count(), pragma_page_size()", [], |r| r.get(0))
+    }
+    /// (lowest, highest) block stored
     pub fn range(&self) -> R<Option<(u64, u64)>> {
         self.0.query_row("SELECT min(number), max(number) FROM blocks", [], |r| Ok(r.get::<_, Option<u64>>(0)?.zip(r.get(1)?)))
     }
@@ -154,24 +160,37 @@ impl Db {
     pub fn tx(&self, hash: &str) -> R<Option<Value>> {
         self.0.query_row("SELECT body FROM txs WHERE hash = ?", [hash], body).optional()
     }
-    /// Newest first, below the (block, index) position `before`.
-    pub fn txs(&self, before: (u64, u32), limit: u32, address: Option<&str>) -> R<Vec<(u64, u32, Value)>> {
-        let row = |r: &Row| Ok((r.get(0)?, r.get(1)?, json(r.get(2)?)?));
-        match address {
-            Some(a) => self
-                .0
-                .prepare_cached("SELECT p.block, p.idx, t.body FROM parties p JOIN txs t ON t.block = p.block AND t.idx = p.idx WHERE p.address = ? AND (p.block, p.idx) < (?, ?) ORDER BY p.block DESC, p.idx DESC LIMIT ?")?
-                .query_map(params![a, before.0, before.1, limit], row)?
-                .collect(),
-            None => self.0.prepare_cached("SELECT block, idx, body FROM txs WHERE (block, idx) < (?, ?) ORDER BY block DESC, idx DESC LIMIT ?")?.query_map(params![before.0, before.1, limit], row)?.collect(),
+    /// Newest first, below the (block, index) position `before`: up to `limit`, or fewer once they
+    /// are `bytes` together (one at least). Also says whether it stopped early.
+    pub fn txs(&self, before: (u64, u32), limit: u32, bytes: usize, address: Option<&str>) -> R<(Vec<(u64, u32, Value)>, bool)> {
+        let mut q = self.0.prepare_cached(match address {
+            Some(_) => "SELECT p.block, p.idx, t.body FROM parties p JOIN txs t ON t.block = p.block AND t.idx = p.idx WHERE (p.block, p.idx) < (?, ?) AND p.address = ?4 ORDER BY p.block DESC, p.idx DESC LIMIT ?3",
+            None => "SELECT block, idx, body FROM txs WHERE (block, idx) < (?, ?) ORDER BY block DESC, idx DESC LIMIT ?3",
+        })?;
+        let mut rows = match address {
+            Some(a) => q.query(params![before.0, before.1, limit, a])?,
+            None => q.query(params![before.0, before.1, limit])?,
+        };
+        let (mut out, mut size) = (vec![], 0);
+        while let Some(r) = rows.next()? {
+            let body: String = r.get(2)?;
+            size += body.len();
+            if size > bytes && !out.is_empty() {
+                return Ok((out, true));
+            }
+            out.push((r.get(0)?, r.get(1)?, json(body)?));
         }
+        Ok((out, false))
     }
 
     /// Drops what is older than `ms`; whole blocks from the bottom, so the rest stays contiguous.
     pub fn prune(&mut self, ms: u64) -> R<usize> {
+        let keep: Option<u64> = self.0.query_row("SELECT number FROM blocks WHERE ts >= ? ORDER BY number LIMIT 1", [ms], |r| r.get(0)).optional()?;
+        keep.map_or(Ok(0), |k| self.cut(k))
+    }
+    /// Drops every block below `keep`.
+    pub fn cut(&mut self, keep: u64) -> R<usize> {
         let tx = self.0.transaction()?;
-        let keep: Option<u64> = tx.query_row("SELECT number FROM blocks WHERE ts >= ? ORDER BY number LIMIT 1", [ms], |r| r.get(0)).optional()?;
-        let Some(keep) = keep else { return Ok(0) };
         let n = tx.execute("DELETE FROM blocks WHERE number < ?", [keep])?;
         for q in ["DELETE FROM txs WHERE block < ?", "DELETE FROM parties WHERE block < ?", "DELETE FROM missed WHERE height < ?"] {
             tx.execute(q, [keep])?;
@@ -231,13 +250,21 @@ mod tests {
     #[test]
     fn transactions_page_by_party_and_are_replaced_with_their_block() {
         let mut db = Db::memory();
-        let pay = json!({"hash": "t2", "from": "0xAa", "to": "0xCc", "receipt": {"logs": [{"topics": ["0xf62eb008aa", format!("0x{:0>64}", "bb".repeat(20))]}]}});
+        let pay = json!({"hash": "t2", "from": "0xAa", "to": "0xCc", "receipt": {"logs": [
+            {"address": crate::abi::MULTIPAYMENT.to_lowercase(), "topics": ["0xf62eb008aa", format!("0x{:0>64}", "bb".repeat(20))]},
+            {"address": "0xEe", "topics": ["0xf62eb008aa", format!("0x{:0>64}", "cd".repeat(20))]}, // not the payment contract
+        ]}});
         db.put(&[full(10, "a", 0, vec![json!({"hash": "t1", "from": "0xAa", "to": "0xDd"}), pay.clone()]), full(11, "b", 0, vec![json!({"hash": "t3", "from": "0xDd", "to": null})])]).unwrap();
-        let of = |db: &Db, a: Option<&str>, before| db.txs(before, 10, a).unwrap().into_iter().map(|t| t.2["hash"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let of = |db: &Db, a: Option<&str>, before| db.txs(before, 10, 1 << 20, a).unwrap().0.into_iter().map(|t| t.2["hash"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         assert_eq!(of(&db, None, (99, 0)), ["t3", "t2", "t1"]);
         assert_eq!(of(&db, None, (10, 1)), ["t1"]);
         assert_eq!(of(&db, Some("0xaa"), (99, 0)), ["t2", "t1"]);
         assert_eq!(of(&db, Some(&format!("0x{}", "bb".repeat(20))), (99, 0)), ["t2"]);
+        assert!(of(&db, Some(&format!("0x{}", "cd".repeat(20))), (99, 0)).is_empty());
+        // stops at the size, but never without one
+        let (list, early) = db.txs((99, 0), 10, 1, None).unwrap();
+        assert_eq!((list.len(), early), (1, true));
+        assert!(!db.txs((99, 0), 3, 1 << 20, None).unwrap().1);
         db.put(&[full(10, "a", 0, vec![pay])]).unwrap();
         assert_eq!(of(&db, Some("0xaa"), (99, 0)), ["t2"]);
         assert_eq!(db.tx("t3").unwrap().unwrap()["from"], "0xDd");
@@ -256,9 +283,11 @@ mod tests {
         assert_eq!(db.range().unwrap(), Some((12, 15)));
         assert!(db.round_of(12).unwrap().is_some());
         assert_eq!(db.missed_since(0).unwrap().len(), 4);
-        assert_eq!(db.txs((99, 0), 99, Some("0xaa")).unwrap().len(), 4);
+        assert_eq!(db.txs((99, 0), 99, 1 << 20, Some("0xaa")).unwrap().0.len(), 4);
         db.prune(14 * 8000).unwrap();
         assert!(db.round_of(12).unwrap().is_none());
         assert_eq!(db.prune(u64::MAX >> 1).unwrap(), 0);
+        assert_eq!((db.cut(15).unwrap(), db.range().unwrap()), (1, Some((15, 15))));
+        assert!(db.used().unwrap() <= db.bytes().unwrap());
     }
 }
