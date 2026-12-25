@@ -3,6 +3,8 @@ use sha3::{Digest, Keccak256};
 
 pub const CONSENSUS: &str = "0x535B3D7A252fa034Ed71F0C53ec0C6F784cB64E1";
 pub const MULTIPAYMENT: &str = "0x00EFd0D4639191C49908A7BddbB9A11A994A8527";
+pub const USERNAMES: &str = "0x2c1DE3b4Dbb4aDebEbB5dcECAe825bE2a9fc6eb6";
+const VALIDATOR_REGISTERED: &str = "0x61809fa303a3a57f4d70552f533f3e0b003173d424590cd4bb22a2afe000990c";
 pub const GET_ROUND_VALIDATORS: &str = "0xa250eaf1";
 
 /// getValidators(offset, count)
@@ -21,6 +23,18 @@ pub fn checksum(a: &str) -> String {
         out.push(if n >= 8 { c.to_ascii_uppercase() } else { c });
     }
     out
+}
+
+/// Whose name or registration a receipt's event is about, and whether it is a registration.
+/// Every event of the username contract is about a name, with the address first.
+pub fn renamed(log: &serde_json::Value) -> Option<(String, bool)> {
+    let from = |c: &str| log["address"].as_str().is_some_and(|a| a.eq_ignore_ascii_case(c));
+    let registered = from(CONSENSUS) && log["topics"][0] == VALIDATOR_REGISTERED;
+    if !registered && !from(USERNAMES) {
+        return None;
+    }
+    let who = log["data"].as_str()?.trim_start_matches("0x").get(24..64)?;
+    Some((checksum(who), registered))
 }
 
 #[derive(Clone, Debug, PartialEq)]

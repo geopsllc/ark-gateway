@@ -133,9 +133,6 @@ async fn finish(st: &Hooks, data: Value) -> Res<()> {
     for (t, r) in txs.iter_mut().zip(got) {
         t["receipt"] = r.unwrap_or_default();
     }
-    if data["contractEvents"].as_array().into_iter().flatten().any(|e| e["event"].as_str().is_some_and(|s| s.starts_with("Username") || s == "ValidatorRegistered")) {
-        st.app.names.notify_one();
-    }
     block.transactions_count = txs.len() as u32;
     let txs = txs.iter().map(|t| tx_from_node(t, &block)).collect();
     st.out.send(FullBlock { block, txs }).await.map_err(|_| "stopped".to_string())

@@ -136,8 +136,12 @@ async fn add(app: &App, f: FullBlock, source: &'static str) -> Res<()> {
             log(format!("round of block {n}: {e}"));
         }
     }
+    let renames = app.core().renames(&f.txs);
     if !app.core().apply(f, source).map_err(db)? {
         return Err(format!("block {n} does not follow the tip"));
+    }
+    if renames {
+        app.names.notify_one();
     }
     let (over, live) = {
         let c = app.core();
@@ -380,12 +384,17 @@ async fn step(app: &App) -> Res<bool> {
 pub async fn directory(app: Arc<App>, genesis: String) {
     loop {
         let news = timeout(Duration::from_secs(1800), app.names.notified()).await.is_ok();
-        if news {
-            sleep(Duration::from_secs(2)).await; // REST may trail the block by a moment
-        }
-        match app.rest.validators().await {
-            Ok(rows) => app.core().directory(&rows),
-            Err(e) => log(e),
+        // REST may trail the block by a moment: look again until it shows
+        for wait in if news { &[1, 2, 5, 15][..] } else { &[0] } {
+            sleep(Duration::from_secs(*wait)).await;
+            match app.rest.validators().await {
+                Ok(rows) => {
+                    if app.core().directory(&rows) {
+                        break;
+                    }
+                }
+                Err(e) => log(e),
+            }
         }
         if app.rest.genesis().await.is_ok_and(|g| g.1 != genesis) {
             log("the chain was reset: restarting");

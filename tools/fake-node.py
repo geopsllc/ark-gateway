@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """A stand-in for the node's webhook server: sends the public testnet's real blocks as the node's
 webhooks would, and passes /rpc and /rest through to it. --drop N skips every Nth block, --twice sends each block twice, --delay S is late.
---replay A B plays blocks A..B again, one every 2 s, hiding the ones that have not come yet."""
+--replay A B plays blocks A..B again, one every 2 s, hiding the ones that have not come yet.
+--new ADDRESS R N hides a validator until one block after R, and its name until one after N; --silent sends no webhooks."""
 
 import argparse, json, secrets, threading, time, urllib.error, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,6 +15,8 @@ ap.add_argument("--twice", action="store_true")
 ap.add_argument("--delay", type=float, default=0)
 ap.add_argument("--rpc", default="https://testnet.mainsailhq.com/rpc/api")
 ap.add_argument("--replay", type=int, nargs=2)
+ap.add_argument("--new", nargs=3)
+ap.add_argument("--silent", action="store_true")
 A = ap.parse_args()
 hooks = []
 cap = A.replay[0] - 1 if A.replay else None  # newest block shown
@@ -28,9 +31,17 @@ class H(BaseHTTPRequestHandler):
     def rest(self, p):
         if cap and p == "/blockchain":
             v = raw(p); v["data"]["block"]["number"] = cap; return 200, v
+        if cap and p.startswith("/rounds?limit=100&page="):  # newest first, as of then
+            behind = (raw("/blockchain")["data"]["block"]["number"] - cap) // 53 // 100
+            p = "/rounds?limit=100&page=" + str(int(p.split("=")[-1]) + behind)
         try: v = raw(p)
         except urllib.error.HTTPError as e: return e.code, {}
         if cap and p.startswith("/blocks?number"): v["data"] = [b for b in v["data"] if b["number"] <= cap]
+        if A.new and p.startswith("/validators"):
+            who, reg, name = A.new[0], int(A.new[1]), int(A.new[2])
+            v["data"] = [w for w in v["data"] if w["address"] != who or cap > reg]
+            for w in v["data"]:
+                if w["address"] == who and cap <= name: w["attributes"].pop("username", None)
         return 200, v
     def rpc(self, q):
         if cap and q["method"] == "eth_blockNumber": return {"id": q["id"], "jsonrpc": "2.0", "result": hex(cap)}
@@ -71,7 +82,7 @@ def block(b):
     return out
 
 threading.Thread(target=ThreadingHTTPServer(("127.0.0.1", A.port), H).serve_forever, daemon=True).start()
-while len(hooks) < 2: time.sleep(0.2)
+while len(hooks) < 2 and not A.silent: time.sleep(0.2)
 if A.replay:
     time.sleep(6)  # the gateway starts below the first one
     for b in get(f"/blocks?number.from={A.replay[0]}&number.to={A.replay[1]}&orderBy=number:asc&limit=100"):

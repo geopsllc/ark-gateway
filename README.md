@@ -27,6 +27,7 @@ Lists give `next` (pass it as `before`) and `from`, the oldest block kept.
 | `fix` | The same, for a block sent earlier with an estimated round or time |
 | `round` | The next round's validators in turn order |
 | `votes` | Validators whose votes, voters or rank changed |
+| `validators` | Validators that are new or renamed, with the snapshot's fields; `username` is empty when given up |
 | `reset` | Your position is unknown: read the snapshot again, then reconnect |
 
 A page can hold fewer rows than `limit` when they are large; go on until `next` is null. 503 means busy or too many streams (100 in all, 10 per visitor).

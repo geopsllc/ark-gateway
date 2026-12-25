@@ -1,6 +1,6 @@
 [package]
 name = "ark-gateway"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "MIT"
 description = "Snapshot and live stream of the ARK Mainsail chain for explorers and wallets"

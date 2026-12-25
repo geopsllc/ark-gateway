@@ -299,8 +299,17 @@ impl Core {
 
     // ---------- validators ----------
 
+    /// Whether the block has a new validator, or another name for a known one.
+    pub fn renames(&self, txs: &[Value]) -> bool {
+        let mut logs = txs.iter().filter_map(|t| t["receipt"]["logs"].as_array()).flatten();
+        logs.any(|l| crate::abi::renamed(l).is_some_and(|(who, new)| new || self.validators.contains_key(&who)))
+    }
+
     /// The REST directory: names, keys and totals. Totals already ahead of it here are kept.
-    pub fn directory(&mut self, rows: &[Value]) {
+    /// Sends the validators that are new or have another name, and says whether there were any.
+    pub fn directory(&mut self, rows: &[Value]) -> bool {
+        let first = self.validators.is_empty();
+        let mut renamed = vec![];
         for w in rows {
             let a = &w["attributes"];
             let address = crate::abi::checksum(w["address"].as_str().unwrap_or(""));
@@ -329,13 +338,24 @@ impl Core {
                     (v.produced, v.fees, v.rewards, v.last) = (old.produced, old.fees.clone(), old.rewards.clone(), old.last.clone());
                 }
                 (v.votes, v.voters, v.rank, v.resigned) = (old.votes.clone(), old.voters, old.rank, old.resigned);
+                if !old.bls.is_empty() {
+                    v.bls = old.bls.clone(); // the contract's, which may be newer
+                }
                 if *old == v {
                     continue;
                 }
             }
+            if self.validators.get(&address).is_none_or(|old| (&old.username, &old.public_key) != (&v.username, &v.public_key)) {
+                renamed.push(json!(v));
+            }
             self.validators.insert(address, v);
             self.snapshot = None;
         }
+        if renamed.is_empty() || first {
+            return false;
+        }
+        self.emit("validators", json!(renamed));
+        true
     }
 
     /// Votes from the contract, ranked as the node ranks them (votes, then address). Sends the rows
@@ -514,6 +534,31 @@ mod tests {
         assert_eq!(c.resume(&start), None);
         assert!(matches!(c.after(1), Next::Gone));
         assert!(matches!(c.after(c.seq - 1), Next::Event(_)) && matches!(c.after(c.seq), Next::Wait));
+    }
+
+    #[test]
+    fn new_and_renamed_validators_are_sent() {
+        let mut c = core();
+        let row = |a: &str, name: &str| json!({ "address": format!("0x{}", a.repeat(20)), "publicKey": "02", "attributes": { "username": name, "validatorPublicKey": "aa" } });
+        assert!(!c.directory(&[row("ab", "one")]), "the first list is in the snapshot");
+        assert!(!c.directory(&[row("ab", "one")]));
+        let last = |c: &Core| match c.after(c.seq - 1) {
+            Next::Event(e) => String::from_utf8(e.bytes.to_vec()).unwrap(),
+            _ => panic!(),
+        };
+        assert!(c.directory(&[row("ab", "two"), row("cd", "")]));
+        let e = last(&c);
+        assert!(e.contains("event: validators") && e.contains("\"username\":\"two\"") && e.to_lowercase().contains(&"cd".repeat(20)));
+        assert!(c.directory(&[row("ab", ""), row("cd", "")]), "a name given up");
+        assert!(last(&c).contains(&crate::abi::checksum(&"ab".repeat(20))) && !last(&c).to_lowercase().contains(&"cd".repeat(20)));
+
+        let tx = |contract: &str, topic: &str, who: &str| [json!({ "receipt": { "logs": [{ "address": contract.to_lowercase(), "topics": [topic], "data": format!("0x{:0>64}00", who.repeat(20)) }] } })];
+        let registered = "0x61809fa303a3a57f4d70552f533f3e0b003173d424590cd4bb22a2afe000990c";
+        assert!(c.renames(&tx(crate::abi::USERNAMES, "0xdc393f1f", "ab")));
+        assert!(!c.renames(&tx(crate::abi::USERNAMES, "0xdc393f1f", "ef")), "not a validator");
+        assert!(c.renames(&tx(crate::abi::CONSENSUS, registered, "ef")));
+        assert!(!c.renames(&tx(crate::abi::CONSENSUS, "0x00", "ab")) && !c.renames(&tx("0xEe", registered, "ab")));
+        assert!(!c.renames(&[json!({ "receipt": null }), json!({ "receipt": { "logs": [{ "address": crate::abi::USERNAMES, "topics": [], "data": "0x" }] } })]));
     }
 
     #[test]
